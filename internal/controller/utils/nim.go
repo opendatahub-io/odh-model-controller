@@ -25,6 +25,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"github.com/hashicorp/go-multierror"
@@ -39,10 +41,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/semantic"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	sigsjson "sigs.k8s.io/json"
 )
 
 type (
@@ -386,6 +390,7 @@ func getModelData(logger logr.Logger, runtime NimRuntime, key string) (*NimModel
 
 	statusCode, body, err := handleRequest(logger, req)
 	if err != nil {
+		logger.Error(err, "failed to fetch NIM model response")
 		return nil, ""
 	}
 
@@ -399,9 +404,20 @@ func getModelData(logger logr.Logger, runtime NimRuntime, key string) (*NimModel
 		return nil, ""
 	}
 
+	if !utf8.Valid(body) {
+		logger.Error(fmt.Errorf("invalid UTF-8"), "invalid NIM model response")
+		return nil, ""
+	}
 	model := &NimModel{}
-	if err := json.Unmarshal(body, model); err != nil {
-		logger.Error(err, "failed to deserialize body")
+	// Match field names exactly and reject duplicate fields. Unknown fields are
+	// intentionally ignored: the API includes data we do not store in Kubernetes.
+	strictErrors, err := sigsjson.UnmarshalStrict(body, model, sigsjson.DisallowDuplicateFields)
+	if err != nil || len(strictErrors) > 0 {
+		logger.Error(fmt.Errorf("invalid JSON structure"), "invalid NIM model response")
+		return nil, ""
+	}
+	if err := validateNimModel(model, runtime); err != nil {
+		logger.Error(err, "invalid NIM model response")
 		return nil, ""
 	}
 	// Re-marshal to include only NimModel fields (excludes bloated fields like 'description')
@@ -413,13 +429,62 @@ func getModelData(logger logr.Logger, runtime NimRuntime, key string) (*NimModel
 	return model, string(minimalJSON)
 }
 
-// maxNIMResponseBytes caps how much we read from any NVIDIA API response.
-// Real payloads are single-digit KiB; 10 MiB is generous headroom.
-const maxNIMResponseBytes = 10 << 20
+const (
+	// Controller-defined safety limit, not an NVIDIA API limit. This also bounds
+	// fields discarded during decoding.
+	maxNIMResponseBytes = 10 << 20
+	// Character limits from the NGC Repository schema.
+	maxNIMNameLength        = 64
+	maxNIMDisplayNameLength = 64
+)
+
+// validateNimModel follows the Repository response schema documented at
+// https://docs.api.nvidia.com/ngc/reference/getrepositorydetails-1.
+// Metadata fields are optional in that schema. The controller requires a name
+// because it becomes a ConfigMap key, and checks supplied identity against the
+// request. Other strings remain opaque metadata in this controller.
+func validateNimModel(model *NimModel, runtime NimRuntime) error {
+	if len(model.Name) < 2 || len(model.Name) > maxNIMNameLength || len(validation.IsConfigMapKey(model.Name)) > 0 || model.Name != runtime.Image {
+		return fmt.Errorf("invalid or unexpected NIM model name")
+	}
+	if !validNimText(model.Namespace, false) || (model.Namespace != "" && model.Namespace != runtime.Org+"/"+runtime.Team) {
+		return fmt.Errorf("invalid or unexpected NIM model namespace")
+	}
+	if utf8.RuneCountInString(model.DisplayName) > maxNIMDisplayNameLength || !validNimText(model.DisplayName, false) {
+		return fmt.Errorf("invalid NIM model displayName")
+	}
+	if !validNimText(model.ShortDescription, true) {
+		return fmt.Errorf("invalid NIM model shortDescription")
+	}
+	if !validNimText(model.LatestTag, false) {
+		return fmt.Errorf("invalid NIM model latestTag")
+	}
+	for _, tag := range model.Tags {
+		if !validNimText(tag, false) {
+			return fmt.Errorf("invalid NIM model tag")
+		}
+	}
+	// The API describes ISO-8601 dates without prescribing a specific layout.
+	if !validNimText(model.UpdatedDate, false) {
+		return fmt.Errorf("invalid NIM model updatedDate")
+	}
+	return nil
+}
+
+func validNimText(value string, multiline bool) bool {
+	if !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) && !(multiline && (r == '\n' || r == '\r' || r == '\t')) {
+			return false
+		}
+	}
+	return true
+}
 
 // handleRequest executes req and returns the status code and body.
-// Body-read errors are logged but not propagated; callers that need the
-// body will fail at json.Unmarshal, status-only callers are unaffected.
+// Incomplete and oversized bodies are rejected before callers decode them.
 func handleRequest(logger logr.Logger, req *http.Request) (int, []byte, error) {
 	logger.V(1).Info(fmt.Sprintf("sending api request %s", req.URL))
 
@@ -432,10 +497,17 @@ func handleRequest(logger logr.Logger, req *http.Request) (int, []byte, error) {
 
 	logger.V(1).Info(fmt.Sprintf("got api response %s", resp.Status))
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNIMResponseBytes))
+	if resp.ContentLength > maxNIMResponseBytes {
+		return resp.StatusCode, nil, fmt.Errorf("NIM API response exceeds size limit")
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNIMResponseBytes+1))
 	if readErr != nil {
-		logger.V(1).Error(readErr, "failed to read response body")
-	} else if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, nil, fmt.Errorf("failed to read NIM API response: %w", readErr)
+	}
+	if len(body) > maxNIMResponseBytes {
+		return resp.StatusCode, nil, fmt.Errorf("NIM API response exceeds size limit")
+	}
+	if resp.StatusCode != http.StatusOK {
 		logger.V(1).Info("non-OK response", "status", resp.StatusCode, "bodyLength", len(body))
 	}
 
