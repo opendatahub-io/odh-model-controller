@@ -25,6 +25,12 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 	} else if !filepath.IsAbs(localBin) {
 		localBin = filepath.Join(repoRoot, localBin)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", "-s", "kustomize", "LOCALBIN="+localBin)
+	cmd.Dir = repoRoot
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "prepare kustomize for manifest renders: %s", output)
 
 	// Render through the same Make target used by deploy-server, including its
 	// namespace replacement. Use two namespaces to catch a hard-coded DNS name.
@@ -60,13 +66,6 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 	}
 
 	// These overlays also ship the server and apply their own namespace values.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "make", "-s", "kustomize", "LOCALBIN="+localBin)
-	cmd.Dir = repoRoot
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, "prepare kustomize for overlay renders: %s", output)
-
 	for _, overlay := range []struct {
 		path      string
 		namespace string
