@@ -35,7 +35,7 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 	}{
 		{"redhat-ods-applications", "redhat-ods-applications", localBin},
 		{"opendatahub", "opendatahub", localBin},
-		{"nested-LOCALBIN", "opendatahub", filepath.Join(repoRoot, "bin", "render-server-test", "tools")},
+		{"nested-LOCALBIN", "opendatahub", filepath.Join(localBin, "render-server-test", "tools")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
