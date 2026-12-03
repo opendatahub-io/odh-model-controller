@@ -374,7 +374,7 @@ render-server: kustomize ## Render model-serving-api manifests for the selected 
 	rm -rf '$(LOCALBIN)/server-overlay' && mkdir -p '$(LOCALBIN)/server-overlay' && \
 	cd '$(LOCALBIN)/server-overlay' && \
 	$(KUSTOMIZE) init && \
-	$(KUSTOMIZE) edit add resource ../../config/server && \
+	$(KUSTOMIZE) edit add resource "$$(realpath --relative-to=. '$(CURDIR)/config/server')" && \
 	$(KUSTOMIZE) edit set namespace '$(NAMESPACE)' && \
 	$(KUSTOMIZE) edit set image "controller=$$SERVER_IMG_REF" && \
 	printf '%s\n' \

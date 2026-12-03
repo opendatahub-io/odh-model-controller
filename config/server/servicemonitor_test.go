@@ -28,12 +28,23 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 
 	// Render through the same Make target used by deploy-server, including its
 	// namespace replacement. Use two namespaces to catch a hard-coded DNS name.
-	for _, namespace := range []string{"redhat-ods-applications", "opendatahub"} {
-		t.Run(namespace, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		localBin  string
+	}{
+		{"redhat-ods-applications", "redhat-ods-applications", localBin},
+		{"opendatahub", "opendatahub", localBin},
+		{"nested-LOCALBIN", "opendatahub", filepath.Join(repoRoot, "bin", "render-server-test", "tools")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			args := []string{"-s", "render-server", "NAMESPACE=" + namespace, "LOCALBIN=" + localBin}
-			if namespace == "redhat-ods-applications" {
+			args := []string{"-s", "render-server", "NAMESPACE=" + tc.namespace, "LOCALBIN=" + tc.localBin}
+			if tc.localBin != localBin {
+				args = append(args, "KUSTOMIZE="+filepath.Join(localBin, "kustomize"))
+			}
+			if tc.name == "redhat-ods-applications" {
 				// Simulate an installed container tool with no local server image.
 				args = append(args, "CONTAINER_TOOL=false")
 			}
@@ -42,9 +53,9 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "render model-serving-api manifests: %s", output)
 
-			bundle, err := os.ReadFile(filepath.Join(localBin, "server-overlay", "server-bundle.yaml"))
+			bundle, err := os.ReadFile(filepath.Join(tc.localBin, "server-overlay", "server-bundle.yaml"))
 			require.NoError(t, err)
-			assertServiceMonitor(t, bundle, namespace)
+			assertServiceMonitor(t, bundle, tc.namespace)
 		})
 	}
 
