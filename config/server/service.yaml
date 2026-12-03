@@ -3,6 +3,8 @@ kind: Service
 metadata:
   name: model-serving-api
   namespace: system
+  labels:
+    app: model-serving-api
   annotations:
     service.beta.openshift.io/serving-cert-secret-name: model-serving-api-tls
 spec:

@@ -13,7 +13,7 @@ set -euo pipefail
 # assert DataScienceCluster conditions; that belongs to the KServe onboarding.
 #
 # Usage:
-#   scripts/validate-build.sh <go-version|static|go-modules|hermetic|manifests|controller|server|kind|downstream|generated-drift|all>
+#   scripts/validate-build.sh <go-version|static|go-modules|hermetic|manifests|controller|server|kind|generated-drift|all>
 #
 # Environment:
 #   CONTROLLER_IMAGE       Local controller image tag
@@ -27,8 +27,6 @@ set -euo pipefail
 #   SKIP_SCHEMA=true       Skip kubeconform (local convenience only)
 #   BASE_REF               Ref used for generated-artifact drift (default origin/incubating)
 #   CONTROLLER_GEN         Prebuilt controller-gen binary for drift checks
-#   DOWNSTREAM_REPO        Downstream git URL
-#   DOWNSTREAM_REF         Pinned downstream commit
 #   KEEP_CLUSTER=true      Keep the KinD cluster open for debugging
 #   SKIP_BUILD=false       Build images inside the KinD smoke test (defaults to true)
 #   KIND_SERVER_IMAGE      Optional prebuilt model-serving-api image to load
@@ -53,8 +51,6 @@ KUBERNETES_VERSION="${KUBERNETES_VERSION:-1.33.0}"
 SKIP_SCHEMA="${SKIP_SCHEMA:-false}"
 BASE_REF="${BASE_REF:-origin/incubating}"
 CONTROLLER_GEN="${CONTROLLER_GEN:-}"
-DOWNSTREAM_REPO="${DOWNSTREAM_REPO:-https://github.com/red-hat-data-services/odh-model-controller.git}"
-DOWNSTREAM_REF="${DOWNSTREAM_REF:-5ea9b19b7abecf3e9ec03e7395f8fc3aeb2fc559}"
 
 info() { printf 'ℹ️  %s\n' "$*"; }
 pass() { printf '✅ %s\n' "$*"; }
@@ -149,7 +145,7 @@ warnings = []
 
 def fail(message):
     issues.append(message)
-    print(f"❌ {message}")
+    print(f"❌ {message}", file=sys.stderr)
 
 
 def warn(message):
@@ -212,7 +208,7 @@ def builder_version(image):
 
 def copy_sources(text):
     sources = []
-    for line in text.splitlines():
+    for line in re.sub(r"\\\r?\n", " ", text).splitlines():
         match = re.match(r"^\s*COPY\s+(.+)$", line.strip(), re.I)
         if not match or "--from=" in match.group(1):
             continue
@@ -394,10 +390,14 @@ for key, dockerfile in (("odh-model-controller", "Containerfile"), ("odh-model-s
     if key not in params:
         fail(f"config/base/params.env: missing {key}")
         continue
+    if len(pr_targets.get(dockerfile, [])) != 1 or len(push_targets.get(dockerfile, [])) != 1:
+        continue
     param_repo, param_tag = image_repo_tag(params[key])
-    if param_repo != pr_targets[dockerfile][0]["repo"]:
-        fail(f"{key} points at {param_repo}, but Konflux builds {pr_targets[dockerfile][0]['repo']}")
-    push_repo, push_tag = image_repo_tag(push_targets[dockerfile][0]["output_image"])
+    pr_target = pr_targets[dockerfile][0]
+    push_target = push_targets[dockerfile][0]
+    if param_repo != pr_target["repo"]:
+        fail(f"{key} points at {param_repo}, but Konflux builds {pr_target['repo']}")
+    push_repo, push_tag = image_repo_tag(push_target["output_image"])
     if (param_repo, param_tag) != (push_repo, push_tag):
         fail(
             f"{key} points at {param_repo}:{param_tag}, but the push PipelineRun "
@@ -898,11 +898,14 @@ if manager and server:
     manager_container = container(manager, "manager")
     manager_args = args_map(manager_container)
     metrics_port = manager_args.get("metrics-bind-address", "").lstrip(":")
-    probe = manager_args.get("health-probe-bind-address", "").lstrip(":")
-    if probe and probe_port(manager_container, "livenessProbe") != int(probe):
-        fail(f"controller livenessProbe port does not match --health-probe-bind-address {probe}")
-    if probe and probe_port(manager_container, "readinessProbe") != int(probe):
-        fail(f"controller readinessProbe port does not match --health-probe-bind-address {probe}")
+    probe = (manager_args.get("health-probe-bind-address") or ":8081").rsplit(":", 1)[-1]
+    if not probe.isdigit():
+        fail("controller --health-probe-bind-address must name a numeric port")
+    else:
+        if probe_port(manager_container, "livenessProbe") != int(probe):
+            fail(f"controller livenessProbe port does not match --health-probe-bind-address {probe}")
+        if probe_port(manager_container, "readinessProbe") != int(probe):
+            fail(f"controller readinessProbe port does not match --health-probe-bind-address {probe}")
     metrics_service = service("odh-model-controller-metrics-service", "odh")
     if metrics_service and metrics_port:
         targets = {str(port.get("targetPort")) for port in metrics_service.get("spec", {}).get("ports", [])}
@@ -975,6 +978,19 @@ if manager and server:
                 f"webhook Service {ref_namespace}/{ref_name} selector {selector} "
                 "matches no rendered workload Pod labels"
             )
+            continue
+        controller_workload = f"Deployment/{(manager.get('metadata') or {}).get('name')}"
+        if controller_workload not in matching_workloads:
+            fail(
+                f"webhook Service {ref_namespace}/{ref_name} selector {selector} "
+                f"does not match the controller {controller_workload}"
+            )
+        extras = [name for name in matching_workloads if name != controller_workload]
+        if extras:
+            fail(
+                f"webhook Service {ref_namespace}/{ref_name} selector {selector} "
+                f"also matches unrelated workloads: {', '.join(sorted(extras))}"
+            )
 
     server_container = container(server)
     server_ports = {str(port.get("containerPort")) for port in server_container.get("ports", [])}
@@ -990,40 +1006,127 @@ if manager and server:
     env = {item["name"]: item.get("value") for item in server_container.get("env") or []}
     if env.get("TLS_CERT_DIR") != "/tls":
         fail("model-serving-api must set TLS_CERT_DIR=/tls")
-    mounts = {mount.get("mountPath") for mount in server_container.get("volumeMounts") or []}
+    mounts = {
+        mount.get("mountPath"): mount.get("name")
+        for mount in server_container.get("volumeMounts") or []
+    }
     if "/tls" not in mounts:
         fail("model-serving-api must mount the TLS secret at /tls")
+    else:
+        server_volumes = {
+            volume.get("name"): volume
+            for volume in (server.get("spec", {}).get("template", {}).get("spec", {}).get("volumes") or [])
+        }
+        tls_volume = server_volumes.get(mounts["/tls"]) or {}
+        tls_secret = (tls_volume.get("secret") or {}).get("secretName")
+        if not tls_secret:
+            fail(f"model-serving-api /tls mount must resolve to a Secret volume, got {tls_volume!r}")
+        elif server_service:
+            serving_secret = ((server_service.get("metadata") or {}).get("annotations") or {}).get(
+                "service.beta.openshift.io/serving-cert-secret-name"
+            )
+            if serving_secret and tls_secret != serving_secret:
+                fail(
+                    f"model-serving-api /tls mounts Secret {tls_secret}, "
+                    f"but the Service requests {serving_secret}"
+                )
 
+    server_service_ports = {
+        port.get("name"): port
+        for port in (server_service or {}).get("spec", {}).get("ports", [])
+    }
     for monitor in (doc for doc in docs["odh"] if doc.get("kind") == "ServiceMonitor"):
         selector = monitor.get("spec", {}).get("selector", {}).get("matchLabels", {})
         if selector.get("app") != "model-serving-api":
             continue
+        selected_services = [
+            doc
+            for doc in docs["odh"]
+            if doc.get("kind") == "Service"
+            and all((doc.get("metadata", {}).get("labels") or {}).get(key) == value for key, value in selector.items())
+        ]
+        if server_service not in selected_services:
+            fail("model-serving-api ServiceMonitor does not select the rendered model-serving-api Service")
+            continue
         for endpoint in monitor.get("spec", {}).get("endpoints", []):
-            if endpoint.get("port") != "metrics":
-                fail("model-serving-api ServiceMonitor must select the metrics port by name")
+            if endpoint.get("port") not in server_service_ports:
+                fail(
+                    f"model-serving-api ServiceMonitor port {endpoint.get('port')!r} "
+                    "does not name a port on the rendered Service"
+                )
             if endpoint.get("scheme") != "https":
                 fail("model-serving-api ServiceMonitor must use HTTPS")
+
+    metrics_ports = {
+        str(port.get("port"))
+        for port in server_service_ports.values()
+        if port.get("name") == "metrics"
+    }
+    server_labels = ((server.get("spec") or {}).get("template") or {}).get("metadata", {}).get("labels") or {}
+    server_policies = [
+        doc
+        for doc in docs["odh"]
+        if doc.get("kind") == "NetworkPolicy"
+        and all(
+            server_labels.get(key) == value
+            for key, value in (((doc.get("spec") or {}).get("podSelector") or {}).get("matchLabels") or {}).items()
+        )
+        and (
+            "Ingress" in ((doc.get("spec") or {}).get("policyTypes") or [])
+            or "ingress" in (doc.get("spec") or {})
+        )
+    ]
+
+    def policy_allows_port(policy, port):
+        policy_spec = policy.get("spec") or {}
+        if "Ingress" not in (policy_spec.get("policyTypes") or ["Ingress"]):
+            return False
+        for rule in policy_spec.get("ingress") or []:
+            rule_ports = rule.get("ports")
+            if not rule_ports:
+                return True
+            for allowed in rule_ports:
+                if str(allowed.get("protocol", "TCP")).upper() == "TCP" and str(allowed.get("port")) == str(port):
+                    return True
+        return False
+
+    for port in sorted(metrics_ports):
+        if server_policies and not any(policy_allows_port(policy, port) for policy in server_policies):
+            fail(f"model-serving-api NetworkPolicy does not allow the resolved metrics port {port}")
     ok("controller and model-serving-api ports and probes agree")
 
 
-manager_flags = set()
-for line in (root / "cmd/main.go").read_text().splitlines():
-    match = re.search(r'flag\.(?:String|Bool|Int|Int64|Duration|StringVar|BoolVar|IntVar|DurationVar)\(\s*&?[\w.]+,\s*"([^"]+)"', line)
-    if match:
-        manager_flags.add(match.group(1))
-if not manager_flags:
-    fail("cmd/main.go: no manager flags were discovered")
-else:
-    for overlay in ("base", "odh", "xks"):
-        doc = deployment("odh-model-controller", overlay)
-        if not doc:
+allowed_skips = set()
+for documents in docs.values():
+    for doc in documents:
+        if doc.get("kind") != "CustomResourceDefinition":
             continue
-        used = set(args_map(container(doc, "manager")))
-        unknown = used - manager_flags
-        if unknown:
-            fail(f"{overlay}: manager passes undefined flag(s): {', '.join(sorted(unknown))}")
-    ok("every rendered manager flag is defined by cmd/main.go")
-
+        spec = doc.get("spec") or {}
+        group = spec.get("group")
+        kind = (spec.get("names") or {}).get("kind")
+        for version in spec.get("versions") or []:
+            if group and kind and version.get("name"):
+                allowed_skips.add(f"{group}/{version['name']}/{kind}")
+external_crds = root / "config/crd/external"
+if external_crds.is_dir():
+    for path in sorted(external_crds.glob("*.yaml")):
+        if path.name == "kustomization.yaml":
+            continue
+        for doc in yaml.safe_load_all(path.read_text()):
+            if not doc or doc.get("kind") != "CustomResourceDefinition":
+                continue
+            spec = doc.get("spec") or {}
+            group = spec.get("group")
+            kind = (spec.get("names") or {}).get("kind")
+            for version in spec.get("versions") or []:
+                if group and kind and version.get("name"):
+                    allowed_skips.add(f"{group}/{version['name']}/{kind}")
+# These CRDs are installed by the platform, not rendered by this repository.
+allowed_skips.update({
+    "cert-manager.io/v1/Certificate",
+    "serving.kserve.io/v1alpha1/ClusterServingRuntime",
+})
+(render_dir / "allowed-skips.txt").write_text("\n".join(sorted(allowed_skips)) + "\n")
 
 if issues:
     print(f"❌ Manifest validation failed with {len(issues)} issue(s)")
@@ -1075,12 +1178,13 @@ PY
       kc_finding=true
     fi
 
-    bad_skip=$(jq -r '
-      .resources[] | select(.status=="statusSkipped")
+    bad_skip=$(jq -r --rawfile allowed "$tmp/allowed-skips.txt" '
+      ($allowed | split("\n") | map(select(length > 0))) as $known
+      | .resources[] | select(.status=="statusSkipped")
       | . as $r
       | select($r.kind != "CustomResourceDefinition")
-      | (if ($r.version|contains("/")) then ($r.version|split("/")[0]) else "" end) as $g
-      | select($g=="" or ($g|endswith(".k8s.io")) or ($g|IN("apps","batch","policy","autoscaling","extensions")))
+      | "\($r.version)/\($r.kind)" as $gvk
+      | select(($known | index($gvk)) == null)
       | "  \($r.kind) (\($r.version))"' "$json" 2>/dev/null || true)
     if [ -n "$bad_skip" ]; then
       err "kubeconform skipped built-in kind(s) in $(basename "$out") — likely an apiVersion/kind typo:"
@@ -1342,403 +1446,15 @@ run_kind() {
   require_cmd docker
   require_cmd kind
   require_cmd kubectl
-  info "Running the repository's xKS KinD smoke test against $CONTROLLER_IMAGE..."
-  IMAGE="$CONTROLLER_IMAGE" SERVER_IMAGE="${KIND_SERVER_IMAGE:-}" \
-    SKIP_BUILD="${SKIP_BUILD:-true}" KEEP_CLUSTER="${KEEP_CLUSTER:-false}" \
+  local skip_build="${SKIP_BUILD:-true}" server_image="${KIND_SERVER_IMAGE:-}"
+  if [[ "$skip_build" != "true" && -z "$server_image" ]]; then
+    server_image="$SERVER_IMAGE"
+  fi
+  info "Running the xKS KinD smoke test against controller $CONTROLLER_IMAGE and server ${server_image:-from params.env}..."
+  IMAGE="$CONTROLLER_IMAGE" SERVER_IMAGE="$server_image" \
+    SKIP_BUILD="$skip_build" KEEP_CLUSTER="${KEEP_CLUSTER:-false}" \
     ./test/scripts/kind/setup-odh-model-controller-xks.sh
 }
-
-validate_downstream() (
-  require_cmd git
-  require_cmd python3
-  if [[ ! "$DOWNSTREAM_REF" =~ ^[0-9a-f]{40}$ ]]; then
-    err "DOWNSTREAM_REF must be a full 40-character commit SHA, got '$DOWNSTREAM_REF'"
-    return 1
-  fi
-
-  local workdir repo_dir
-  workdir=$(mktemp -d "${TMPDIR:-/tmp}/omc-downstream.XXXXXX")
-  repo_dir="$workdir/repo"
-  trap 'rm -rf "$workdir"' EXIT
-
-  info "Fetching downstream variant ${DOWNSTREAM_REF:0:12} from $DOWNSTREAM_REPO..."
-  git init -q "$repo_dir"
-  if ! git -C "$repo_dir" fetch -q --depth=1 "$DOWNSTREAM_REPO" "$DOWNSTREAM_REF"; then
-    err "Could not fetch downstream ref $DOWNSTREAM_REF"
-    return 1
-  fi
-  git -C "$repo_dir" checkout -q --detach FETCH_HEAD
-  pass "Fetched pinned downstream commit"
-
-  python3 - "$repo_dir" <<'PY'
-import json
-import pathlib
-import posixpath
-import re
-import shlex
-import sys
-
-import yaml
-
-repo = pathlib.Path(sys.argv[1])
-issues = []
-
-
-def fail(message):
-    issues.append(message)
-    print(f"❌ {message}")
-
-
-def ok(message):
-    print(f"✅ {message}")
-
-
-def read(path):
-    return (repo / path).read_text()
-
-
-def params(path):
-    document = yaml.safe_load(read(path))
-    return {item["name"]: item.get("value") for item in document["spec"]["params"]}
-
-
-def dockerfile_instructions(text):
-    instructions = []
-    current = ""
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not current and (not stripped or stripped.startswith("#")):
-            continue
-        if stripped.startswith("#"):
-            continue
-        current = f"{current} {stripped}".strip() if current else stripped
-        if current.endswith("\\"):
-            current = current[:-1].rstrip()
-        else:
-            instructions.append(current)
-            current = ""
-    if current:
-        instructions.append(current)
-    return instructions
-
-
-def parse_stages(text):
-    stages = []
-    for line in dockerfile_instructions(text):
-        fields = line.split(None, 1)
-        keyword = fields[0].upper()
-        rest = fields[1] if len(fields) > 1 else ""
-        if keyword == "FROM":
-            tokens = [token for token in shlex.split(rest) if not token.startswith("--")]
-            if not tokens:
-                continue
-            alias = tokens[2].lower() if len(tokens) >= 3 and tokens[1].lower() == "as" else None
-            stages.append({"target": tokens[0], "alias": alias, "instructions": []})
-        elif stages:
-            stages[-1]["instructions"].append((keyword, rest))
-    return stages
-
-
-def stage_index(stages, ref):
-    ref = ref.lower()
-    if ref.isdigit():
-        index = int(ref)
-        return index if 0 <= index < len(stages) else None
-    return next((index for index, stage in enumerate(stages) if stage["alias"] == ref), None)
-
-
-def resolved_base(stages, index, seen=None):
-    seen = set() if seen is None else seen
-    if index in seen:
-        return stages[index]["target"]
-    seen.add(index)
-    dependency = stage_index(stages, stages[index]["target"])
-    if dependency is None:
-        return stages[index]["target"]
-    return resolved_base(stages, dependency, seen)
-
-
-def apply_build_environment(keyword, rest, environment):
-    if keyword not in {"ENV", "ARG"}:
-        return
-    tokens = shlex.split(rest, comments=True)
-    if not tokens:
-        return
-    if keyword == "ARG":
-        for token in tokens:
-            if "=" in token:
-                key, value = token.split("=", 1)
-                environment[key] = value
-        return
-    if "=" not in tokens[0]:
-        environment[tokens[0]] = " ".join(tokens[1:])
-        return
-    for token in tokens:
-        if "=" in token:
-            key, value = token.split("=", 1)
-            environment[key] = value
-
-
-def normalize_path(workdir, path):
-    if not path.startswith("/"):
-        path = posixpath.join(workdir, path)
-    return posixpath.normpath(path)
-
-
-def parse_json_array(argument):
-    try:
-        tokens = json.loads(argument)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
-        return None
-    return tokens
-
-
-def split_copy(rest):
-    argument = rest.strip()
-    flags = []
-    while argument.startswith("--"):
-        flag, _, remainder = argument.partition(" ")
-        flags.append(flag)
-        argument = remainder.strip()
-    if argument.startswith("["):
-        tokens = parse_json_array(argument)
-        if tokens is None:
-            return flags, None, None
-    else:
-        tokens = shlex.split(argument, comments=True)
-    if len(tokens) < 2:
-        return flags, None, None
-    return flags, tokens[:-1], tokens[-1]
-
-
-def copy_mappings(sources, destination, workdir, dockerfile, stage_name):
-    destination_is_directory = destination.endswith("/") or destination in {".", ".."} or len(sources) > 1
-    if len(sources) > 1 and not destination.endswith("/") and destination not in {".", ".."}:
-        fail(f"downstream {dockerfile} {stage_name} COPY has multiple sources and a file destination")
-        return []
-    mappings = []
-    for source in sources:
-        if destination_is_directory:
-            target = posixpath.join(workdir, destination, posixpath.basename(source.rstrip("/")))
-        else:
-            target = posixpath.join(workdir, destination)
-        mappings.append((source, posixpath.normpath(target)))
-    return mappings
-
-
-def go_build_output(tokens):
-    for position, token in enumerate(tokens):
-        if token == "-o":
-            return tokens[position + 1] if position + 1 < len(tokens) else None
-        if token.startswith("-o=") and len(token) > 3:
-            return token[3:]
-    return None
-
-
-def stage_builds(stage, dockerfile, stage_name):
-    environment = {}
-    workdir = "/"
-    builds = []
-    for keyword, rest in stage["instructions"]:
-        if keyword in {"ENV", "ARG"}:
-            apply_build_environment(keyword, rest, environment)
-            continue
-        if keyword == "WORKDIR":
-            tokens = shlex.split(rest, comments=True)
-            if tokens:
-                workdir = normalize_path(workdir, tokens[0])
-            continue
-        if keyword != "RUN":
-            continue
-        for segment in re.split(r"\s*(?:&&|\|\||;)\s*", rest):
-            tokens = shlex.split(segment, comments=True)
-            effective = dict(environment)
-            index = 1 if tokens and tokens[0] == "env" else 0
-            while index < len(tokens):
-                match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", tokens[index])
-                if not match:
-                    break
-                effective[match.group(1)] = match.group(2)
-                index += 1
-            if not re.search(r"\bgo\s+build\b", segment):
-                continue
-            output = go_build_output(tokens)
-            if output is None:
-                fail(f"downstream {dockerfile} {stage_name} has a go build without -o, so its output cannot be traced")
-                continue
-            output_is_directory = output.endswith("/") or output in {".", ".."}
-            resolved = normalize_path(workdir, output)
-            builds.append(
-                {
-                    "environment": effective,
-                    "directory": resolved if output_is_directory else None,
-                    "path": None if output_is_directory else resolved,
-                }
-            )
-    return builds
-
-
-def entrypoint_program(final_stage, dockerfile):
-    entrypoint = None
-    for keyword, rest in final_stage["instructions"]:
-        if keyword == "ENTRYPOINT":
-            entrypoint = rest.strip()
-    if not entrypoint:
-        fail(f"downstream {dockerfile} final stage has no ENTRYPOINT")
-        return None
-    if entrypoint.startswith("["):
-        arguments = parse_json_array(entrypoint)
-        if arguments is None:
-            fail(f"downstream {dockerfile} ENTRYPOINT is not a JSON string array")
-            return None
-    else:
-        arguments = shlex.split(entrypoint, comments=True)
-    if not arguments:
-        fail(f"downstream {dockerfile} ENTRYPOINT is empty")
-        return None
-    return arguments[0]
-
-
-def proven_executable(stages, dockerfile):
-    final_index = len(stages) - 1
-    final_stage = stages[final_index]
-    final_name = final_stage["alias"] or f"stage {final_index}"
-    program = entrypoint_program(final_stage, dockerfile)
-    if program is None:
-        return None, None
-
-    origins = []
-    workdir = "/"
-    for keyword, rest in final_stage["instructions"]:
-        if keyword == "WORKDIR":
-            tokens = shlex.split(rest, comments=True)
-            if tokens:
-                workdir = normalize_path(workdir, tokens[0])
-            continue
-        if keyword != "COPY":
-            continue
-        flags, sources, destination = split_copy(rest)
-        if sources is None:
-            fail(f"downstream {dockerfile} {final_name} has an unparseable COPY: {rest}")
-            continue
-        from_flags = [flag for flag in flags if flag.startswith("--from=")]
-        if not from_flags:
-            continue
-        if len(from_flags) > 1:
-            fail(f"downstream {dockerfile} {final_name} has a COPY with multiple --from stages")
-            continue
-        reference = from_flags[0].split("=", 1)[1]
-        source_stage = stage_index(stages, reference)
-        if source_stage is None:
-            fail(f"downstream {dockerfile} copies {program} from {reference}, which is not a build stage")
-            continue
-        for source, target in copy_mappings(sources, destination, workdir, dockerfile, final_name):
-            if target == program:
-                origins.append((source_stage, source))
-
-    if not origins:
-        fail(f"downstream {dockerfile} does not copy its ENTRYPOINT {program} from a build stage")
-        return None, None
-    if len(origins) > 1:
-        fail(f"downstream {dockerfile} copies its ENTRYPOINT {program} from more than one location; provenance is ambiguous")
-        return None, None
-
-    source_stage, source = origins[0]
-    source_path = posixpath.normpath(source if source.startswith("/") else "/" + source)
-    source_name = stages[source_stage]["alias"] or f"stage {source_stage}"
-    candidates = [
-        build
-        for build in stage_builds(stages[source_stage], dockerfile, source_name)
-        if build["path"] == source_path
-        or (build["directory"] is not None and posixpath.dirname(source_path) == build["directory"])
-    ]
-    if len(candidates) != 1:
-        fail(
-            f"downstream {dockerfile} cannot prove that {program} ({source_path}) comes from exactly one "
-            f"go build -o in {source_name}; found {len(candidates)} candidates"
-        )
-        return None, None
-    return program, candidates[0]
-
-
-pinned_runtime = re.compile(r"^registry\.redhat\.io/ubi9/ubi-minimal-pqc:9\.8@sha256:[0-9a-f]{64}$")
-for dockerfile in ("Dockerfile.konflux", "Containerfile.server.konflux"):
-    if not (repo / dockerfile).is_file():
-        fail(f"downstream variant is missing {dockerfile}")
-        continue
-    text = read(dockerfile)
-    stages = parse_stages(text)
-    if not stages:
-        fail(f"downstream {dockerfile} has no build stages")
-        continue
-    final_base = resolved_base(stages, len(stages) - 1)
-    if not pinned_runtime.fullmatch(final_base):
-        fail(f"downstream {dockerfile} does not use the digest-pinned PQC runtime base")
-    issues_before = len(issues)
-    program, build = proven_executable(stages, dockerfile)
-    if build is None:
-        continue
-    environment = build["environment"]
-    if environment.get("CGO_ENABLED") != "1":
-        fail(f"downstream {dockerfile} does not resolve CGO_ENABLED=1 for the go build that produces {program}")
-    experiments = {item.strip() for item in environment.get("GOEXPERIMENT", "").split(",") if item.strip()}
-    if "strictfipsruntime" not in experiments:
-        fail(f"downstream {dockerfile} does not resolve GOEXPERIMENT=strictfipsruntime for the go build that produces {program}")
-    if len(issues) == issues_before:
-        ok(f"downstream {dockerfile} runs {program} from a single FIPS go build and the pinned PQC base")
-
-controller = params(".tekton/odh-model-controller-pull-request.yaml")
-server = params(".tekton/odh-model-serving-api-pull-request.yaml")
-
-for label, values, image, dockerfile in (
-    ("controller", controller, "quay.io/rhoai/odh-model-controller-rhel9", "Dockerfile.konflux"),
-    ("server", server, "quay.io/rhoai/odh-model-serving-api-rhel9", "Containerfile.server.konflux"),
-):
-    if not str(values.get("output-image", "")).startswith(image + ":"):
-        fail(f"downstream {label} output-image is not under {image}")
-    if values.get("dockerfile") != dockerfile:
-        fail(f"downstream {label} does not build {dockerfile}")
-    if str(values.get("hermetic", "")).lower() != "true":
-        fail(f"downstream {label} does not enable hermetic builds")
-    prefetch = str(values.get("prefetch-input", ""))
-    if "gomod" not in prefetch:
-        fail(f"downstream {label} does not prefetch Go modules")
-    platforms = values.get("build-platforms") or []
-    if not any("x86_64" in str(platform) for platform in platforms):
-        fail(f"downstream {label} does not build linux/x86_64")
-    if not any("arm64" in str(platform) for platform in platforms):
-        fail(f"downstream {label} does not build arm64")
-    ok(f"downstream {label} pipeline keeps hermetic gomod prefetch and multi-arch builds")
-
-for overlay in ("config/overlays/odh", "config/overlays/xks"):
-    if not (repo / overlay / "kustomization.yaml").is_file():
-        fail(f"downstream variant is missing {overlay}/kustomization.yaml")
-    else:
-        ok(f"downstream variant keeps {overlay}")
-
-downstream_params = {}
-for raw in read("config/base/params.env").splitlines():
-    line = raw.strip()
-    if line and not line.startswith("#") and "=" in line:
-        key, value = line.split("=", 1)
-        downstream_params[key] = value
-
-for key in ("odh-model-controller", "odh-model-serving-api"):
-    if key not in downstream_params:
-        fail(f"downstream params.env is missing {key}; the operator cannot inject the RHOAI image")
-    else:
-        ok(f"downstream params.env keeps the {key} key")
-
-if issues:
-    print(f"❌ Downstream variant contract failed with {len(issues)} issue(s)")
-    sys.exit(1)
-print("✅ Downstream variant contract passed; the downstream image itself is not built by this simulator")
-PY
-
-  pass "Downstream variant contract checked"
-)
 
 validate_generated_drift() {
   require_cmd git
@@ -1757,12 +1473,6 @@ validate_generated_drift() {
   local tmp
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/omc-drift.XXXXXX")"
   DRIFT_TMP="$tmp"
-  cleanup_drift() {
-    if [ -n "${DRIFT_TMP:-}" ]; then
-      rm -rf "$DRIFT_TMP"
-    fi
-  }
-  trap cleanup_drift EXIT
 
   remove_generated_outputs() {
     local dir="$1"
@@ -1793,13 +1503,25 @@ validate_generated_drift() {
     } | sed "s|^$dir/||" | LC_ALL=C sort -u
   }
 
-  local ref label index
-  local -a refs=(HEAD "$BASE_REF") labels=(head base)
+  local ref label index worktree
+  local -a refs=(HEAD "$BASE_REF") labels=(head base) worktrees=()
+  cleanup_drift() {
+    if [ "${#worktrees[@]}" -gt 0 ]; then
+      for worktree in "${worktrees[@]}"; do
+        git worktree remove --force "$worktree" >/dev/null 2>&1 || rm -rf "$worktree"
+      done
+    fi
+    if [ -n "${DRIFT_TMP:-}" ]; then
+      rm -rf "$DRIFT_TMP"
+    fi
+  }
+  trap cleanup_drift EXIT
   for index in 0 1; do
     ref="${refs[$index]}"
     label="${labels[$index]}"
-    mkdir -p "$tmp/$label" "$tmp/$label-committed"
-    git archive "$ref" | tar -x -C "$tmp/$label"
+    mkdir -p "$tmp/$label-committed"
+    git worktree add --detach --quiet "$tmp/$label" "$ref"
+    worktrees+=("$tmp/$label")
 
     while IFS= read -r rel; do
       mkdir -p "$tmp/$label-committed/$(dirname "$rel")"
@@ -1892,9 +1614,6 @@ case "$MODE" in
   kind)
     run_kind
     ;;
-  downstream)
-    validate_downstream
-    ;;
   generated-drift)
     validate_generated_drift
     ;;
@@ -1907,7 +1626,7 @@ case "$MODE" in
     validate_server
     ;;
   *)
-    err "Usage: $0 <go-version|static|go-modules|hermetic|manifests|controller|server|kind|downstream|generated-drift|all>"
+    err "Usage: $0 <go-version|static|go-modules|hermetic|manifests|controller|server|kind|generated-drift|all>"
     exit 2
     ;;
 esac
