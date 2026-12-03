@@ -17,7 +17,14 @@ import (
 )
 
 func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
-	repoRoot := filepath.Join("..", "..")
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	require.NoError(t, err)
+	localBin := os.Getenv("LOCALBIN")
+	if localBin == "" {
+		localBin = filepath.Join(repoRoot, "bin")
+	} else if !filepath.IsAbs(localBin) {
+		localBin = filepath.Join(repoRoot, localBin)
+	}
 
 	// Render through the same Make target used by deploy-server, including its
 	// namespace replacement. Use two namespaces to catch a hard-coded DNS name.
@@ -25,7 +32,7 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 		t.Run(namespace, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			args := []string{"-s", "render-server", "NAMESPACE=" + namespace}
+			args := []string{"-s", "render-server", "NAMESPACE=" + namespace, "LOCALBIN=" + localBin}
 			if namespace == "redhat-ods-applications" {
 				// Simulate an installed container tool with no local server image.
 				args = append(args, "CONTAINER_TOOL=false")
@@ -35,7 +42,7 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "render model-serving-api manifests: %s", output)
 
-			bundle, err := os.ReadFile(filepath.Join(repoRoot, "bin", "server-overlay", "server-bundle.yaml"))
+			bundle, err := os.ReadFile(filepath.Join(localBin, "server-overlay", "server-bundle.yaml"))
 			require.NoError(t, err)
 			assertServiceMonitor(t, bundle, namespace)
 		})
@@ -52,8 +59,7 @@ func TestRenderedServiceMonitorSelectsServiceAndVerifiesTLS(t *testing.T) {
 		t.Run(overlay.path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			kustomize, err := filepath.Abs(filepath.Join(repoRoot, "bin", "kustomize"))
-			require.NoError(t, err)
+			kustomize := filepath.Join(localBin, "kustomize")
 			cmd := exec.CommandContext(ctx, kustomize, "build", overlay.path)
 			cmd.Dir = repoRoot
 			var stderr bytes.Buffer
