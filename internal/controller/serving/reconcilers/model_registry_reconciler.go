@@ -2,8 +2,10 @@ package reconcilers
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/go-logr/logr"
 	infrctrl "github.com/kubeflow/hub/pkg/inferenceservice-controller"
@@ -45,6 +47,32 @@ func modelRegistryNamespace(dsc *unstructured.Unstructured) (string, error) {
 	return "", fmt.Errorf("%w: invalid namespace", errGetMRNamespaceFromDSC)
 }
 
+// Shared HTTP clients for Model Registry calls, built once so connections are
+// reused across reconciles. A dedicated transport is used so that skipping TLS
+// verification never leaks into http.DefaultClient.
+var mrHTTPClients = map[bool]*http.Client{
+	false: newModelRegistryHTTPClient(false),
+	true:  newModelRegistryHTTPClient(true),
+}
+
+func newModelRegistryHTTPClient(skipTLSVerify bool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if skipTLSVerify {
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // opt-in via MR_SKIP_TLS_VERIFY
+			MinVersion:         tls.VersionTLS12,
+		}
+	}
+
+	return &http.Client{
+		Transport: transport,
+		// Requests carry the controller credentials; never follow redirects.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func NewModelRegistryInferenceServiceReconciler(client client.Client, log logr.Logger, skipTLSVerify bool, bearerToken string) (*infrctrl.InferenceServiceController, error) {
 	dscList, err := utils.ListUnstructuredByGroupKind(context.Background(), client, utils.GroupKind.DataScienceCluster)
 	if err != nil {
@@ -62,19 +90,26 @@ func NewModelRegistryInferenceServiceReconciler(client client.Client, log logr.L
 
 	log.Info("Model Registry Namespace from DataScienceCluster", "Namespace", mrNamespaceFromDSC)
 
-	return infrctrl.NewInferenceServiceController(
+	// The Model Registry endpoint must only be resolved from Services in the
+	// namespace configured in the DataScienceCluster. The namespace label and the
+	// URL annotation on the InferenceService are user-controlled, so their keys are
+	// intentionally left empty to make the library ignore them.
+	mrController := infrctrl.NewInferenceServiceController(
 		client,
 		log,
-		skipTLSVerify,
+		false, // TLS settings are applied by OverrideHTTPClient below
 		bearerToken,
 		constants.ModelRegistryInferenceServiceIdLabel,
 		constants.ModelRegistryRegisteredModelIdLabel,
 		constants.ModelRegistryModelVersionIdLabel,
-		constants.ModelRegistryNamespaceLabel,
+		"", // namespace label: not honored
 		constants.ModelRegistryNameLabel,
-		constants.ModelRegistryUrlAnnotation,
+		"", // URL annotation: not honored
 		constants.ModelRegistryFinalizer,
 		constants.ModelRegistryServiceAnnotation,
 		mrNamespaceFromDSC,
-	), nil
+	)
+	mrController.OverrideHTTPClient(mrHTTPClients[skipTLSVerify])
+
+	return mrController, nil
 }
