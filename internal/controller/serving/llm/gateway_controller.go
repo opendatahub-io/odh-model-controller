@@ -419,23 +419,27 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 	return r.reconcileGatewayScrapeExclusion(ctx, gateway, true)
 }
 
-// reconcileGatewayScrapeExclusion makes our PodMonitor the sole scraper. Istio
-// uses explicit infrastructure labels when present, otherwise Gateway labels.
-// Updating their source, rather than running pods, also covers pod replacement.
+// reconcileGatewayScrapeExclusion makes our PodMonitor the sole scraper. Explicit
+// infrastructure labels reach pods even when OpenShift disables Gateway metadata
+// inheritance. Updating their source also covers pod replacement.
 func (r *GatewayReconciler) reconcileGatewayScrapeExclusion(ctx context.Context, gateway *gatewayapiv1.Gateway, enabled bool) error {
 	before := gateway.DeepCopy()
 	changed := false
 	if enabled {
-		if infra := gateway.Spec.Infrastructure; infra != nil && infra.Labels != nil {
-			if _, exists := infra.Labels[gatewayScrapeIgnoreLabel]; !exists {
-				infra.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
-				changed = true
-			}
-		} else if _, exists := gateway.Labels[gatewayScrapeIgnoreLabel]; !exists {
-			if gateway.Labels == nil {
-				gateway.Labels = make(map[string]string)
-			}
-			gateway.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
+		if gateway.Spec.Infrastructure == nil {
+			gateway.Spec.Infrastructure = &gatewayapiv1.GatewayInfrastructure{}
+		}
+		infra := gateway.Spec.Infrastructure
+		if infra.Labels == nil {
+			infra.Labels = make(map[gatewayapiv1.LabelKey]gatewayapiv1.LabelValue)
+		}
+		if _, exists := infra.Labels[gatewayScrapeIgnoreLabel]; !exists {
+			infra.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
+			changed = true
+		}
+		// Migrate markers written by the old metadata-inheritance path.
+		if gateway.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+			delete(gateway.Labels, gatewayScrapeIgnoreLabel)
 			changed = true
 		}
 	} else {

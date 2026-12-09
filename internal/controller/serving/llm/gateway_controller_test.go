@@ -536,7 +536,10 @@ var _ = Describe("Gateway Controller", func() {
 	})
 
 	Context("Gateway PodMonitor", func() {
-		const ignoreLabel = "istio-prometheus-ignore"
+		const (
+			ignoreLabel    = "istio-prometheus-ignore"
+			explicitLabels = "labels"
+		)
 
 		It("should create PodMonitor when gateway is referenced by LLMInferenceService", func(ctx SpecContext) {
 			gatewayName := setupReferencedGateway(ctx)
@@ -551,39 +554,61 @@ var _ = Describe("Gateway Controller", func() {
 				HaveField("TargetLabel", "llm_isvc_gateway"), HaveField("TargetLabel", "gateway_name")))
 		})
 
-		DescribeTable("coordinates Kuadrant exclusion without overwriting user labels", func(ctx SpecContext, infrastructure, userOptOut bool) {
+		DescribeTable("coordinates Kuadrant exclusion without overwriting user labels", func(ctx SpecContext, infrastructure string, userOptOut bool) {
 			gatewayName := pkgtest.GenerateUniqueTestName("scrape-owner")
 			labels := map[string]string{"user-label": "preserved"}
 			if userOptOut {
 				// Kuadrant checks presence, not the label's value.
 				labels[ignoreLabel] = ""
 			}
-			opts := []fixture.GatewayOption{fixture.WithGatewayLabels(labels)}
-			if infrastructure {
-				opts = make([]fixture.GatewayOption, 0, len(labels))
-				for key, value := range labels {
-					opts = append(opts, fixture.WithInfrastructureLabels(key, value))
+			opts := make([]fixture.GatewayOption, 0, 2)
+			opts = append(opts, fixture.WithGatewayLabels(labels), func(gw *gatewayapiv1.Gateway) {
+				switch infrastructure {
+				case "absent", "legacy":
+					gw.Spec.Infrastructure = nil
+				case "parametersRef":
+					gw.Spec.Infrastructure.ParametersRef = &gatewayapiv1.LocalParametersReference{Kind: "ConfigMap", Name: "gateway-clusterip"}
+				case explicitLabels:
+					gw.Spec.Infrastructure.Annotations = map[gatewayapiv1.AnnotationKey]gatewayapiv1.AnnotationValue{"user-annotation": "preserved"}
+					for key, value := range labels {
+						fixture.WithInfrastructureLabels(key, value)(gw)
+					}
 				}
-			}
+				if infrastructure == "legacy" {
+					gw.Labels[ignoreLabel] = "odh-model-controller"
+				}
+			})
 			gateway := createGateway(ctx, gatewayName, opts...)
+			originalInfrastructure := gateway.Spec.Infrastructure.DeepCopy()
 			key := client.ObjectKeyFromObject(gateway)
 			createLLMServiceForGateway(ctx, gatewayName)
 			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
 			expected := "odh-model-controller"
-			if userOptOut {
+			if userOptOut && infrastructure == explicitLabels {
 				expected = ""
 			}
 			verifyLabels := func(g Gomega, enabled bool) {
 				g.Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
-				actual := gateway.Labels
-				if infrastructure {
-					actual = make(map[string]string)
-					for k, v := range gateway.Spec.Infrastructure.Labels {
-						actual[string(k)] = string(v)
-					}
+				g.Expect(gateway.Labels).To(HaveKeyWithValue("user-label", "preserved"))
+				if userOptOut {
+					g.Expect(gateway.Labels).To(HaveKeyWithValue(ignoreLabel, ""))
+				} else {
+					g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
 				}
-				g.Expect(actual).To(HaveKeyWithValue("user-label", "preserved"))
-				if enabled || userOptOut {
+				// OpenShift disables metadata inheritance; only explicit infrastructure labels reach pods.
+				g.Expect(gateway.Spec.Infrastructure).NotTo(BeNil())
+				if originalInfrastructure != nil {
+					g.Expect(gateway.Spec.Infrastructure.ParametersRef).To(Equal(originalInfrastructure.ParametersRef))
+					g.Expect(gateway.Spec.Infrastructure.Annotations).To(Equal(originalInfrastructure.Annotations))
+				}
+				actual := make(map[string]string)
+				for k, v := range gateway.Spec.Infrastructure.Labels {
+					actual[string(k)] = string(v)
+				}
+				if infrastructure == explicitLabels {
+					g.Expect(actual).To(HaveKeyWithValue("user-label", "preserved"))
+				}
+				if enabled || expected == "" {
 					g.Expect(actual).To(HaveKeyWithValue(ignoreLabel, expected))
 				} else {
 					g.Expect(actual).NotTo(HaveKey(ignoreLabel))
@@ -613,10 +638,13 @@ var _ = Describe("Gateway Controller", func() {
 			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
 			Eventually(func(g Gomega) { verifyLabels(g, true) }).Should(Succeed())
 		},
-			Entry("inherited Gateway labels", false, false),
-			Entry("explicit infrastructure labels", true, false),
-			Entry("user Gateway opt-out", false, true),
-			Entry("user infrastructure opt-out", true, true),
+			Entry("absent infrastructure", "absent", false),
+			Entry("empty infrastructure", "empty", false),
+			Entry("parametersRef-only infrastructure", "parametersRef", false),
+			Entry("explicit infrastructure labels", explicitLabels, false),
+			Entry("legacy controller-owned metadata exclusion", "legacy", false),
+			Entry("preserves user Gateway opt-out", "absent", true),
+			Entry("user infrastructure opt-out", explicitLabels, true),
 		)
 
 		It("does not exclude Kuadrant when the PodMonitor is user-managed", func(ctx SpecContext) {
@@ -631,6 +659,7 @@ var _ = Describe("Gateway Controller", func() {
 			Consistently(func(g Gomega) {
 				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
 				g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
+				g.Expect(gateway.Spec.Infrastructure == nil || len(gateway.Spec.Infrastructure.Labels) == 0).To(BeTrue())
 			}).Should(Succeed())
 		})
 
@@ -650,7 +679,8 @@ var _ = Describe("Gateway Controller", func() {
 			createLLMServiceForGateway(ctx, gatewayName)
 			Eventually(func(g Gomega) {
 				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
-				g.Expect(gateway.Labels).To(HaveKeyWithValue(ignoreLabel, "odh-model-controller"))
+				g.Expect(gateway.Spec.Infrastructure).NotTo(BeNil())
+				g.Expect(gateway.Spec.Infrastructure.Labels).To(HaveKeyWithValue(gatewayapiv1.LabelKey(ignoreLabel), gatewayapiv1.LabelValue("odh-model-controller")))
 				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(monitor), monitor)).To(Succeed())
 				g.Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(BeEmpty())
 			}).Should(Succeed())
@@ -677,7 +707,8 @@ var _ = Describe("Gateway Controller", func() {
 			key := types.NamespacedName{Name: gatewayName, Namespace: testNs}
 			Eventually(func(g Gomega) {
 				g.Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
-				g.Expect(gateway.Labels).To(HaveKey(ignoreLabel))
+				g.Expect(gateway.Spec.Infrastructure).NotTo(BeNil())
+				g.Expect(gateway.Spec.Infrastructure.Labels).To(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
 			}).Should(Succeed())
 
 			Eventually(func() error {
@@ -696,6 +727,7 @@ var _ = Describe("Gateway Controller", func() {
 			Eventually(func(g Gomega) {
 				g.Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
 				g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
+				g.Expect(gateway.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
 			}).Should(Succeed())
 		})
 
