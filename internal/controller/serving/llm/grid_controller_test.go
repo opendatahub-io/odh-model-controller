@@ -191,9 +191,16 @@ var _ = Describe("Grid provider reconciliation", Ordered, func() {
 	optIn := func(ctx context.Context) {
 		Expect(envTest.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(Succeed())
 		ns.Labels = map[string]string{llmcontroller.GridAllowedLabel: "true"}
-		gateway.Annotations = map[string]string{llmcontroller.GridServingAnnotation: `{"networkName":"grid-test","namespace":"grid-test-identity","serviceAccount":"grid-client","tokenSecret":"grid-token","siteLabels":"grid.praxis.fast/provider-site=test"}`}
 		Expect(envTest.Update(ctx, ns)).To(Succeed())
-		Expect(envTest.Update(ctx, gateway)).To(Succeed())
+		Eventually(func() error {
+			// Gateway monitoring also patches labels; do not overwrite those
+			// changes with the object retained from BeforeEach.
+			if err := envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway); err != nil {
+				return err
+			}
+			gateway.Annotations = map[string]string{llmcontroller.GridServingAnnotation: `{"networkName":"grid-test","namespace":"grid-test-identity","serviceAccount":"grid-client","tokenSecret":"grid-token","siteLabels":"grid.praxis.fast/provider-site=test"}`}
+			return envTest.Update(ctx, gateway)
+		}).Should(Succeed())
 	}
 	optOut := func(ctx SpecContext) {
 		Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
