@@ -422,7 +422,7 @@ KUBECTL_VALIDATE = $(LOCALBIN)/kubectl-validate
 KUSTOMIZE_VERSION ?= v5.5.0
 CONTROLLER_TOOLS_VERSION ?= v0.16.4
 ENVTEST_VERSION ?= $(shell go list -m -f '{{ if .Replace }}{{ .Replace.Version }}{{ else }}{{ .Version }}{{ end }}' sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
-GOLANGCI_LINT_VERSION ?= v2.11.3
+GOLANGCI_LINT_VERSION ?= v2.16.0
 KUBECTL_VALIDATE_VERSION ?= v0.0.4
 
 .PHONY: kustomize

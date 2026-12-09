@@ -57,13 +57,12 @@ var _ = Describe("LLMInferenceService KEDA Prometheus auth resource watches", fu
 		}
 	}
 
-	createLLMISVCWithKEDA := func(ctx context.Context) *kservev1alpha2.LLMInferenceService {
+	createLLMISVCWithKEDA := func(ctx context.Context) {
 		llmisvc := fixture.LLMInferenceService(pkgtest.GenerateUniqueTestName("keda-llmisvc"),
 			fixture.InNamespace[*kservev1alpha2.LLMInferenceService](testNs),
 			fixture.WithScaling(prometheusScaling()),
 		)
 		Expect(envTest.Client.Create(ctx, llmisvc)).Should(Succeed())
-		return llmisvc
 	}
 
 	It("creates the shared KEDA auth resources through the live reconcile loop", func(ctx SpecContext) {

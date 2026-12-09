@@ -49,12 +49,12 @@ var _ = Describe("Auth Posture Enforcement", func() {
 		}
 	})
 
-	drainEvents := func(reason string) []string {
+	drainEvents := func() []string {
 		var matched []string
 		for {
 			select {
 			case ev := <-eventRecorder.Events:
-				if strings.Contains(ev, reason) {
+				if strings.Contains(ev, "AuthPostureMismatch") {
 					matched = append(matched, ev)
 				}
 			default:
@@ -79,7 +79,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc2)).Should(Succeed())
 
 			Consistently(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).
 				WithTimeout(2 * time.Second).
 				WithPolling(300 * time.Millisecond).
@@ -101,7 +101,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc2)).Should(Succeed())
 
 			Eventually(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).ShouldNot(BeEmpty())
 		})
 
@@ -113,7 +113,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc)).Should(Succeed())
 
 			Consistently(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).
 				WithTimeout(2 * time.Second).
 				WithPolling(300 * time.Millisecond).
@@ -137,7 +137,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc4)).Should(Succeed())
 
 			Eventually(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).ShouldNot(BeEmpty())
 		})
 
@@ -156,7 +156,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc2)).Should(Succeed())
 
 			Eventually(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).ShouldNot(BeEmpty())
 
 			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -166,10 +166,10 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			drainEvents("AuthPostureMismatch")
+			drainEvents()
 
 			Consistently(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).
 				WithTimeout(2 * time.Second).
 				WithPolling(300 * time.Millisecond).
@@ -191,7 +191,7 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			Expect(envTest.Client.Create(ctx, svc2)).Should(Succeed())
 
 			Eventually(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).ShouldNot(BeEmpty())
 
 			// Mark svc2 with a deletion timestamp by setting a finalizer then deleting
@@ -220,11 +220,11 @@ var _ = Describe("Auth Posture Enforcement", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			drainEvents("AuthPostureMismatch")
+			drainEvents()
 
 			// With svc2 terminating, svc1 is the only active member - no mismatch possible
 			Consistently(func() []string {
-				return drainEvents("AuthPostureMismatch")
+				return drainEvents()
 			}).WithContext(ctx).
 				WithTimeout(2 * time.Second).
 				WithPolling(300 * time.Millisecond).

@@ -25,6 +25,10 @@ linters:
     - unused
   settings:
     goconst:
+      # Preserve the pre-v2.12 scope; composite literals were not checked.
+      exclude-types:
+        - Call
+        - CompositeLit
       ignore-string-values:
         - ^true$
     revive:

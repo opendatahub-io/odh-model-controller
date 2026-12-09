@@ -61,7 +61,7 @@ var _ = Describe("InferenceService Controller", func() {
 	Describe("Dashboard reconciler", func() {
 		var testNs string
 
-		createServingRuntime := func(namespace, path string) *kservev1alpha1.ServingRuntime {
+		createServingRuntime := func(namespace, path string) {
 			servingRuntime := &kservev1alpha1.ServingRuntime{}
 			err := testutils.ConvertToStructuredResource(path, servingRuntime)
 			Expect(err).NotTo(HaveOccurred())
@@ -69,7 +69,6 @@ var _ = Describe("InferenceService Controller", func() {
 			if err := k8sClient.Create(ctx, servingRuntime); err != nil && !k8sErrors.IsAlreadyExists(err) {
 				Fail(err.Error())
 			}
-			return servingRuntime
 		}
 
 		createInferenceService := func(namespace, name string, path string, isRaw ...bool) *kservev1beta1.InferenceService {
@@ -107,7 +106,7 @@ var _ = Describe("InferenceService Controller", func() {
 			timeout10s := time.Second * 10
 			interval4s := time.Second * 4
 			It("[raw] it should delete the associated configmap", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs, KserveServingRuntimePath1)
 				OvmsInferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1, true)
 
 				Expect(k8sClient.Delete(ctx, OvmsInferenceService)).Should(Succeed())
@@ -118,7 +117,7 @@ var _ = Describe("InferenceService Controller", func() {
 					return err
 				}, timeout10s, interval4s).ShouldNot(Succeed())
 
-				_ = createServingRuntime(testNs, UnsupprtedMetricsServingRuntimePath)
+				createServingRuntime(testNs, UnsupprtedMetricsServingRuntimePath)
 				SklearnInferenceService := createInferenceService(testNs, UnsupportedMetricsInferenceServiceName, UnsupportedMetricsInferenceServicePath, true)
 
 				Expect(k8sClient.Delete(ctx, SklearnInferenceService)).Should(Succeed())
@@ -134,15 +133,14 @@ var _ = Describe("InferenceService Controller", func() {
 
 	Describe("The KServe Raw reconciler", func() {
 		var testNs string
-		createServingRuntime := func(namespace, path string) *kservev1alpha1.ServingRuntime {
+		createServingRuntime := func(namespace string) {
 			servingRuntime := &kservev1alpha1.ServingRuntime{}
-			err := testutils.ConvertToStructuredResource(path, servingRuntime)
+			err := testutils.ConvertToStructuredResource(KserveServingRuntimePath1, servingRuntime)
 			Expect(err).NotTo(HaveOccurred())
 			servingRuntime.SetNamespace(namespace)
 			if err := k8sClient.Create(ctx, servingRuntime); err != nil && !k8sErrors.IsAlreadyExists(err) {
 				Expect(err).NotTo(HaveOccurred())
 			}
-			return servingRuntime
 		}
 
 		createInferenceService := func(namespace, name string, path string) *kservev1beta1.InferenceService {
@@ -170,7 +168,7 @@ var _ = Describe("InferenceService Controller", func() {
 
 		When("deploying a Kserve RawDeployment model", func() {
 			It("it should create a default clusterrolebinding for auth", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				inferenceService.Annotations[constants.EnableAuthODHAnnotation] = "true"
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
@@ -191,7 +189,7 @@ var _ = Describe("InferenceService Controller", func() {
 				}, timeout, interval).Should(HaveOccurred())
 			})
 			It("it should create a custom rolebinding if isvc has a SA defined", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				inferenceService.Annotations[constants.EnableAuthODHAnnotation] = "true"
 				inferenceService.Spec.Predictor.ServiceAccountName = CustomServiceAccountName
@@ -207,7 +205,7 @@ var _ = Describe("InferenceService Controller", func() {
 				}, timeout, interval).ShouldNot(HaveOccurred())
 			})
 			It("should maintain CRB when 2 isvcs use the same SA with different auth requirements", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 
 				isvc1 := createInferenceService(testNs, "isvc-with-auth", KserveInferenceServicePath1)
 				isvc1.Annotations[constants.EnableAuthODHAnnotation] = "true"
@@ -254,7 +252,7 @@ var _ = Describe("InferenceService Controller", func() {
 					return k8sClient.Get(ctx, key, service)
 				}, timeout, interval).Should(Succeed())
 
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
 				}
@@ -281,7 +279,7 @@ var _ = Describe("InferenceService Controller", func() {
 					key := types.NamespacedName{Name: isvcService.Name, Namespace: isvcService.Namespace}
 					return k8sClient.Get(ctx, key, service)
 				}, timeout, interval).Should(Succeed())
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
 				}
@@ -320,7 +318,7 @@ var _ = Describe("InferenceService Controller", func() {
 					key := types.NamespacedName{Name: isvcService.Name, Namespace: isvcService.Namespace}
 					return k8sClient.Get(ctx, key, service)
 				}, timeout, interval).Should(Succeed())
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
 				}
@@ -346,7 +344,7 @@ var _ = Describe("InferenceService Controller", func() {
 					return k8sClient.Get(ctx, key, service)
 				}, timeout, interval).Should(Succeed())
 
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
 				}
@@ -402,7 +400,7 @@ var _ = Describe("InferenceService Controller", func() {
 			})
 
 			It("it should create a metrics service and servicemonitor auth", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil {
 					Expect(err).NotTo(HaveOccurred())
@@ -424,7 +422,7 @@ var _ = Describe("InferenceService Controller", func() {
 		})
 		When("deleting a Kserve RawDeployment model", func() {
 			It("the associated route should be deleted", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
@@ -439,7 +437,7 @@ var _ = Describe("InferenceService Controller", func() {
 				}, timeout, interval).Should(HaveOccurred())
 			})
 			It("the associated metrics service and servicemonitor should be deleted", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil {
 					Expect(err).NotTo(HaveOccurred())
@@ -460,7 +458,7 @@ var _ = Describe("InferenceService Controller", func() {
 				}, timeout, interval).Should(HaveOccurred())
 			})
 			It("CRB is deleted only when all associated isvcs are deleted", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				// create 2 isvcs with no SA (i.e default) and 2 with a custom SA
 				defaultIsvc1 := createInferenceService(testNs, "default-1", KserveInferenceServicePath1)
 				defaultIsvc1.Annotations[constants.EnableAuthODHAnnotation] = "true"
@@ -539,7 +537,7 @@ var _ = Describe("InferenceService Controller", func() {
 		})
 		When("namespace no longer has any RawDeployment models", func() {
 			It("should delete the default clusterrolebinding", func() {
-				_ = createServingRuntime(testNs, KserveServingRuntimePath1)
+				createServingRuntime(testNs)
 				inferenceService := createInferenceService(testNs, KserveOvmsInferenceServiceName, KserveInferenceServicePath1)
 				if err := k8sClient.Create(ctx, inferenceService); err != nil && !k8sErrors.IsAlreadyExists(err) {
 					Expect(err).NotTo(HaveOccurred())
