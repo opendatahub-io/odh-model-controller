@@ -1,6 +1,6 @@
 module github.com/opendatahub-io/odh-model-controller
 
-go 1.26.8
+go 1.27.4
 
 require (
 	github.com/evanphx/json-patch/v5 v5.9.11

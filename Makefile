@@ -9,10 +9,10 @@ NAMESPACE ?= opendatahub
 KSERVE_E2E_NAMESPACE ?= kserve
 # Upstream Go for post-KServe OCP e2e. Prow ships Red Hat Go with GOTOOLCHAIN=local
 # forced, which cannot satisfy go.mod (env overrides are ignored by RH Go).
-E2E_GO_VERSION ?= 1.25.8
-# Official checksums from https://go.dev/dl/?mode=json&include=all (go1.25.8).
-E2E_GO_SHA256_AMD64 ?= ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6
-E2E_GO_SHA256_ARM64 ?= 7d137f59f66bb93f40a6b2b11e713adc2a9d0c8d9ae581718e3fad19e5295dc7
+E2E_GO_VERSION ?= 1.27.4
+# Official checksums from https://go.dev/dl/?mode=json&include=all (go1.27.4).
+E2E_GO_SHA256_AMD64 ?= 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+E2E_GO_SHA256_ARM64 ?= 3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
 E2E_GO_ROOT = $(LOCALBIN)/go$(E2E_GO_VERSION)
 E2E_GO = $(E2E_GO_ROOT)/bin/go
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
