@@ -20,13 +20,13 @@ fi
 
 "${kube[@]}" create namespace istio-system --dry-run=client -o yaml | "${kube[@]}" apply -f -
 "${kube[@]}" create namespace authconfig-e2e --dry-run=client -o yaml | "${kube[@]}" apply -f -
-"${helm_cmd[@]}" upgrade --install istio-base base --repo https://istio-release.storage.googleapis.com/charts \
+"${helm_cmd[@]}" upgrade --install istio-base base --repo https://blob.istio.io/istio-release/charts \
   --namespace istio-system --version "$istio_version" --wait --timeout 180s
-"${helm_cmd[@]}" upgrade --install istiod istiod --repo https://istio-release.storage.googleapis.com/charts \
+"${helm_cmd[@]}" upgrade --install istiod istiod --repo https://blob.istio.io/istio-release/charts \
   --namespace istio-system --version "$istio_version" \
   --values "$project_root/test/config/authconfig-e2e/kind-mesh.yaml" \
   --set resources.requests.cpu=100m --set resources.requests.memory=128Mi --wait --timeout 180s
-"${helm_cmd[@]}" upgrade --install authconfig-gateway gateway --repo https://istio-release.storage.googleapis.com/charts \
+"${helm_cmd[@]}" upgrade --install authconfig-gateway gateway --repo https://blob.istio.io/istio-release/charts \
   --namespace authconfig-e2e --version "$istio_version" --set service.type=ClusterIP \
   --set autoscaling.enabled=false --set resources.requests.cpu=10m \
   --set resources.requests.memory=64Mi --wait --timeout 180s
