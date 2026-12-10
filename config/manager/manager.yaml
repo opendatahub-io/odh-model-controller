@@ -66,8 +66,13 @@ spec:
         image: controller:latest
         name: manager
         imagePullPolicy: Always
+        ports:
+        - containerPort: 8081
+          name: healthz
+          protocol: TCP
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop:
             - "ALL"
