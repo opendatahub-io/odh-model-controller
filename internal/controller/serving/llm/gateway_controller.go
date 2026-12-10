@@ -58,6 +58,11 @@ import (
 	"github.com/opendatahub-io/odh-model-controller/internal/informercache"
 )
 
+// Kuadrant excludes pods carrying this label, regardless of its value. Use a
+// controller-specific value so cleanup preserves opt-outs with other values.
+const gatewayScrapeIgnoreLabel = "istio-prometheus-ignore"
+const gatewayScrapeIgnoreOwner = "odh-model-controller"
+
 // GatewayReconciler reconciles Gateway resources to create EnvoyFilter and AuthPolicy
 // independently of LLMInferenceService lifecycle. This ensures that TLS configuration
 // for Authorino is available even when no models are deployed.
@@ -85,7 +90,7 @@ func NewGatewayReconciler(client client.Client, scheme *runtime.Scheme, recorder
 	}
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=networking.istio.io,resources=envoyfilters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuadrant.io,resources=authpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=podmonitors,verbs=get;list;watch;create;update;patch;delete
@@ -143,13 +148,22 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if scrape := gateway.GetLabels()[constants.RhoaiObservabilityLabel]; referencedByLLMService && scrape != "false" {
-		if err := r.reconcileGatewayPodMonitor(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
-			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway PodMonitor: %v", err)
-			return ctrl.Result{}, err
+		if err := r.reconcileGatewayPodMonitor(ctx, logger, gateway); err != nil {
+			if !meta.IsNoMatchError(err) {
+				r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway PodMonitor: %v", err)
+				return ctrl.Result{}, err
+			}
+			// Never leave Kuadrant excluded if our monitoring API is absent.
+			if err := r.reconcileGatewayScrapeExclusion(ctx, gateway, false); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	} else {
 		if err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete gateway PodMonitor: %v", err)
+			return ctrl.Result{}, err
+		}
+		if err := r.reconcileGatewayScrapeExclusion(ctx, gateway, false); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -369,7 +383,7 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 
 	if existing != nil && !utils.IsManagedByOpenDataHub(existing) {
 		logger.V(1).Info("Skipping PodMonitor reconciliation - not managed by odh-model-controller", "name", podMonitorName)
-		return nil
+		return r.reconcileGatewayScrapeExclusion(ctx, gateway, false)
 	}
 
 	desired := r.desiredGatewayPodMonitor(gateway)
@@ -379,7 +393,7 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 
 	if !delta.HasChanges() {
 		logger.V(1).Info("No changes detected for PodMonitor", "name", podMonitorName)
-		return nil
+		return r.reconcileGatewayScrapeExclusion(ctx, gateway, true)
 	}
 
 	if delta.IsAdded() {
@@ -402,6 +416,48 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 		}
 	}
 
+	return r.reconcileGatewayScrapeExclusion(ctx, gateway, true)
+}
+
+// reconcileGatewayScrapeExclusion makes our PodMonitor the sole scraper. Explicit
+// infrastructure labels reach pods even when OpenShift disables Gateway metadata
+// inheritance. Updating their source also covers pod replacement.
+func (r *GatewayReconciler) reconcileGatewayScrapeExclusion(ctx context.Context, gateway *gatewayapiv1.Gateway, enabled bool) error {
+	before := gateway.DeepCopy()
+	changed := false
+	if enabled {
+		if gateway.Spec.Infrastructure == nil {
+			gateway.Spec.Infrastructure = &gatewayapiv1.GatewayInfrastructure{}
+		}
+		infra := gateway.Spec.Infrastructure
+		if infra.Labels == nil {
+			infra.Labels = make(map[gatewayapiv1.LabelKey]gatewayapiv1.LabelValue)
+		}
+		if _, exists := infra.Labels[gatewayScrapeIgnoreLabel]; !exists {
+			infra.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
+			changed = true
+		}
+		// Migrate markers written by the old metadata-inheritance path.
+		if gateway.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+			delete(gateway.Labels, gatewayScrapeIgnoreLabel)
+			changed = true
+		}
+	} else {
+		if gateway.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+			delete(gateway.Labels, gatewayScrapeIgnoreLabel)
+			changed = true
+		}
+		if infra := gateway.Spec.Infrastructure; infra != nil && infra.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+			delete(infra.Labels, gatewayScrapeIgnoreLabel)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := r.Client.Patch(ctx, gateway, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to reconcile gateway scrape exclusion: %w", err)
+	}
 	return nil
 }
 
@@ -474,13 +530,8 @@ func (r *GatewayReconciler) desiredGatewayPodMonitor(gateway *gatewayapiv1.Gatew
 							TargetLabel: "llm_isvc_gateway",
 						},
 					},
-					MetricRelabelConfigs: []monitoringv1.RelabelConfig{
-						{
-							SourceLabels: []monitoringv1.LabelName{"__name__"},
-							Regex:        "istio_requests_total|istio_request_duration_milliseconds_(bucket|sum|count)|istio_request_bytes_(bucket|sum|count)|istio_response_bytes_(bucket|sum|count)",
-							Action:       "keep",
-						},
-					},
+					// Keep the full endpoint: this replaces Kuadrant's generic
+					// scrape, including its non-Istio gateway metrics.
 				},
 			},
 		},
@@ -983,9 +1034,10 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 			return utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldLabManaged := e.ObjectOld.GetLabels()[constants.ODHManaged]
-			newLabManaged := e.ObjectNew.GetLabels()[constants.ODHManaged]
-			if oldLabManaged != newLabManaged {
+			// Infrastructure label changes affect which labels Istio puts on
+			// pods, even for gateways that opt out of EnvoyFilter management.
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
 				return true
 			}
 			oldAnnManaged := e.ObjectOld.GetAnnotations()[constants.ODHManaged]
@@ -999,11 +1051,6 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 			oldTLS := e.ObjectOld.GetAnnotations()[constants.AuthorinoTLSBootstrapAnnotation]
 			newTLS := e.ObjectNew.GetAnnotations()[constants.AuthorinoTLSBootstrapAnnotation]
 			if oldTLS != newTLS {
-				return true
-			}
-			oldScrape := e.ObjectOld.GetLabels()[constants.RhoaiObservabilityLabel]
-			newScrape := e.ObjectNew.GetLabels()[constants.RhoaiObservabilityLabel]
-			if oldScrape != newScrape {
 				return true
 			}
 			return utils.ShouldCreateEnvoyFilterForGateway(e.ObjectNew.(*gatewayapiv1.Gateway))
