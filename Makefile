@@ -9,10 +9,10 @@ NAMESPACE ?= opendatahub
 KSERVE_E2E_NAMESPACE ?= kserve
 # Upstream Go for post-KServe OCP e2e. Prow ships Red Hat Go with GOTOOLCHAIN=local
 # forced, which cannot satisfy go.mod (env overrides are ignored by RH Go).
-E2E_GO_VERSION ?= 1.25.8
-# Official checksums from https://go.dev/dl/?mode=json&include=all (go1.25.8).
-E2E_GO_SHA256_AMD64 ?= ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6
-E2E_GO_SHA256_ARM64 ?= 7d137f59f66bb93f40a6b2b11e713adc2a9d0c8d9ae581718e3fad19e5295dc7
+E2E_GO_VERSION ?= 1.27.4
+# Official checksums from https://go.dev/dl/?mode=json&include=all (go1.27.4).
+E2E_GO_SHA256_AMD64 ?= 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+E2E_GO_SHA256_ARM64 ?= 3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
 E2E_GO_ROOT = $(LOCALBIN)/go$(E2E_GO_VERSION)
 E2E_GO = $(E2E_GO_ROOT)/bin/go
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
@@ -362,24 +362,42 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
 
-.PHONY: deploy-server
-deploy-server: kustomize ## Deploy model-serving-api to the K8s cluster specified in ~/.kube/config.
+.PHONY: render-server
+render-server: kustomize ## Render model-serving-api manifests for the selected namespace.
 	@SERVER_IMG_REF="$(SERVER_IMG)"; \
-	if command -v $(CONTAINER_TOOL) >/dev/null 2>&1; then \
-		digest="$$($(CONTAINER_TOOL) inspect --format='{{index .RepoDigests 0}}' '$(SERVER_IMG)' 2>/dev/null)"; \
+	if command -v '$(strip $(CONTAINER_TOOL))' >/dev/null 2>&1; then \
+		digest="$$('$(strip $(CONTAINER_TOOL))' inspect --format='{{index .RepoDigests 0}}' '$(SERVER_IMG)' 2>/dev/null || true)"; \
 		if [ -n "$$digest" ]; then \
 			SERVER_IMG_REF="$$digest"; \
 		fi; \
 	fi; \
 	rm -rf '$(LOCALBIN)/server-overlay' && mkdir -p '$(LOCALBIN)/server-overlay' && \
 	cd '$(LOCALBIN)/server-overlay' && \
-	$(KUSTOMIZE) init && \
-	$(KUSTOMIZE) edit add resource ../../config/server && \
-	$(KUSTOMIZE) edit set namespace '$(NAMESPACE)' && \
-	$(KUSTOMIZE) edit set image "controller=$$SERVER_IMG_REF" && \
-	$(KUSTOMIZE) build . > server-bundle.yaml && \
-	$(KUBECTL) apply -f server-bundle.yaml
-	$(KUBECTL) rollout status deployment/model-serving-api -n '$(NAMESPACE)' --timeout=120s
+	'$(KUSTOMIZE)' init && \
+	'$(KUSTOMIZE)' edit add resource "$$(realpath --relative-to=. '$(CURDIR)/config/server')" && \
+	'$(KUSTOMIZE)' edit set namespace '$(NAMESPACE)' && \
+	'$(KUSTOMIZE)' edit set image "controller=$$SERVER_IMG_REF" && \
+	printf '%s\n' \
+		'replacements:' \
+		'  - source:' \
+		'      kind: Service' \
+		'      name: model-serving-api' \
+		'      fieldPath: metadata.namespace' \
+		'    targets:' \
+		'      - select:' \
+		'          kind: ServiceMonitor' \
+		'          name: model-serving-api-metrics' \
+		'        fieldPaths:' \
+		'          - spec.endpoints.0.tlsConfig.serverName' \
+		'        options:' \
+		'          delimiter: "."' \
+		'          index: 1' >> kustomization.yaml && \
+	'$(KUSTOMIZE)' build . > server-bundle.yaml
+
+.PHONY: deploy-server
+deploy-server: render-server ## Deploy model-serving-api to the K8s cluster specified in ~/.kube/config.
+	'$(KUBECTL)' apply -f '$(LOCALBIN)/server-overlay/server-bundle.yaml'
+	'$(KUBECTL)' rollout status deployment/model-serving-api -n '$(NAMESPACE)' --timeout=120s
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -404,7 +422,7 @@ KUBECTL_VALIDATE = $(LOCALBIN)/kubectl-validate
 KUSTOMIZE_VERSION ?= v5.5.0
 CONTROLLER_TOOLS_VERSION ?= v0.16.4
 ENVTEST_VERSION ?= $(shell go list -m -f '{{ if .Replace }}{{ .Replace.Version }}{{ else }}{{ .Version }}{{ end }}' sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
-GOLANGCI_LINT_VERSION ?= v2.11.3
+GOLANGCI_LINT_VERSION ?= v2.16.0
 KUBECTL_VALIDATE_VERSION ?= v0.0.4
 
 .PHONY: kustomize

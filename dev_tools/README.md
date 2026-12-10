@@ -37,7 +37,7 @@ This will also add .devspace to your .gitignore file. If it doesn't, please add 
 
 ## Building the Dev Image
 
-The devspace dev image is defined in `Containerfile.devspace`. It is based on the same `ubi9/go-toolset` image used in the production `Containerfile`, with additional directory permissions for devspace compatibility.
+The devspace dev image is defined in `Containerfile.devspace`. It is based on the same UBI 10 Go 1.27.4 toolset used in the production `Containerfile`, with additional directory permissions for devspace compatibility.
 
 To build and push a new version:
 

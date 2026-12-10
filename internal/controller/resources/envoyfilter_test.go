@@ -291,7 +291,7 @@ var _ = Describe("EnvoyFilterStore", func() {
 })
 
 var _ = Describe("EnvoyFilterComparator", func() {
-	createEnvoyFilterForComparison := func(name, namespace string, workloadSelector map[string]string) *istioclientv1alpha3.EnvoyFilter {
+	createEnvoyFilterForComparison := func(workloadSelector map[string]string) *istioclientv1alpha3.EnvoyFilter {
 		var selector *istiov1alpha3.WorkloadSelector
 		if workloadSelector != nil {
 			selector = &istiov1alpha3.WorkloadSelector{
@@ -300,8 +300,8 @@ var _ = Describe("EnvoyFilterComparator", func() {
 		}
 		return &istioclientv1alpha3.EnvoyFilter{
 			ObjectMeta: v1.ObjectMeta{
-				Name:      name,
-				Namespace: namespace,
+				Name:      "test-ef",
+				Namespace: "test-ns",
 			},
 			Spec: istiov1alpha3.EnvoyFilter{
 				WorkloadSelector: selector,
@@ -327,8 +327,8 @@ var _ = Describe("EnvoyFilterComparator", func() {
 
 	Context("Spec comparison", func() {
 		It("should detect differences in WorkloadSelector", func(ctx SpecContext) {
-			ef1 := createEnvoyFilterForComparison("test-ef", "test-ns", map[string]string{"app": "gateway"})
-			ef2 := createEnvoyFilterForComparison("test-ef", "test-ns", map[string]string{"app": "different"})
+			ef1 := createEnvoyFilterForComparison(map[string]string{"app": "gateway"})
+			ef2 := createEnvoyFilterForComparison(map[string]string{"app": "different"})
 
 			spec1Json, _ := json.Marshal(&ef1.Spec)
 			spec2Json, _ := json.Marshal(&ef2.Spec)
@@ -336,8 +336,8 @@ var _ = Describe("EnvoyFilterComparator", func() {
 		})
 
 		It("should detect no differences when specs are identical", func(ctx SpecContext) {
-			ef1 := createEnvoyFilterForComparison("test-ef", "test-ns", map[string]string{"app": "gateway"})
-			ef2 := createEnvoyFilterForComparison("test-ef", "test-ns", map[string]string{"app": "gateway"})
+			ef1 := createEnvoyFilterForComparison(map[string]string{"app": "gateway"})
+			ef2 := createEnvoyFilterForComparison(map[string]string{"app": "gateway"})
 
 			spec1Json, _ := json.Marshal(&ef1.Spec)
 			spec2Json, _ := json.Marshal(&ef2.Spec)
