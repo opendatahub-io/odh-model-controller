@@ -286,6 +286,7 @@ jobs:
         run: |
           import os
           import re
+          import subprocess
           import sys
 
           dry_run = os.environ.get('DRY_RUN', 'false') == 'true'
@@ -303,7 +304,7 @@ jobs:
             content = f.read()
 
           manifest_line_pattern = re.compile(
-            r'(\["(?:kserve|modelcontroller|wva|modelexpress)"\]="opendatahub-io:(?:kserve|odh-model-controller|workload-variant-autoscaler|modelexpress):)'
+            r'(\["(?:kserve|modelcontroller|wva|modelexpress)"\]="opendatahub-io:(?P<repo>kserve|odh-model-controller|workload-variant-autoscaler|modelexpress):)'
             r'([^:@"]+(?:@[a-f0-9]{7,40})?)'
             r'(:[^:"]+")'
           )
@@ -313,14 +314,33 @@ jobs:
             print(f"::error::No ODH_COMPONENT_MANIFESTS entries found in {manifest_script}")
             sys.exit(1)
 
-          updated_content, count = manifest_line_pattern.subn(rf"\1{tag_name}\3", content)
-          if count == 0:
-            print("  - No changes needed")
-            raise SystemExit(0)
+          modelexpress_tag = tag_name
+          if any(repo == 'modelexpress' for _, repo, _, _ in matches):
+            # ModelExpress may publish the patch-zero GA tag (odh-v3.6.0) for odh-v3.6.
+            candidates = [tag_name]
+            if re.fullmatch(r'odh-v\d+\.\d+', tag_name):
+              candidates.append(f'{tag_name}.0')
+            refs = [f'refs/tags/{tag}' for tag in candidates]
+            result = subprocess.run(
+              ['git', 'ls-remote', '--refs', 'https://github.com/opendatahub-io/modelexpress.git', *refs],
+              check=True, stdout=subprocess.PIPE, text=True,
+            )
+            published = {line.split('\t')[1] for line in result.stdout.splitlines()}
+            for tag, ref in zip(candidates, refs):
+              if ref in published:
+                modelexpress_tag = tag
+                break
+            else:
+              sys.exit(f"::error::No ModelExpress release tag found; expected {' or '.join(candidates)}")
 
+          def replace_ref(match):
+            prefix, repo, old_ref, suffix = match.groups()
+            new_ref = modelexpress_tag if repo == 'modelexpress' else tag_name
+            print(f"    - {repo}: {old_ref} → {new_ref}")
+            return f'{prefix}{new_ref}{suffix}'
+
+          updated_content, count = manifest_line_pattern.subn(replace_ref, content)
           print(f"  ✓ {'Would update' if dry_run else 'Updated'} {count} manifest ref(s)")
-          for _, old_ref, _ in matches:
-            print(f"    - {old_ref} → {tag_name}")
 
           if not dry_run:
             with open(manifest_script, 'w') as f:
