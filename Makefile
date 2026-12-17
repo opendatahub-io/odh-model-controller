@@ -283,6 +283,10 @@ lint: golangci-lint ## Run golangci-lint linter
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	$(GOLANGCI_LINT) run --fix
 
+# kube-linter manifest lint targets (lint-manifests/<profile>, one per
+# deployment context) — see hack/lint-manifests.mk.
+include hack/lint-manifests.mk
+
 .PHONY: validate-samples
 validate-samples: kubectl-validate manifests-update ## Validate sample YAMLs against CRD schemas.
 	$(KUBECTL_VALIDATE) --local-crds config/crd/external/ server/samples/*.yaml
