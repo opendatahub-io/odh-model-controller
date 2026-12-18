@@ -19,6 +19,8 @@ package llm_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
@@ -27,13 +29,22 @@ import (
 	. "github.com/onsi/gomega"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	istioclientv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	kserveconstants "github.com/kserve/kserve/pkg/constants"
 
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/constants"
+	"github.com/opendatahub-io/odh-model-controller/internal/controller/serving/llm"
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/serving/llm/fixture"
 	pkgtest "github.com/opendatahub-io/odh-model-controller/internal/controller/testing"
 	testutils "github.com/opendatahub-io/odh-model-controller/test/utils"
@@ -535,10 +546,392 @@ var _ = Describe("Gateway Controller", func() {
 	})
 
 	Context("Gateway PodMonitor", func() {
-		It("should create PodMonitor when gateway is referenced by LLMInferenceService", func(ctx SpecContext) {
+		const (
+			ignoreLabel    = "istio-prometheus-ignore"
+			explicitLabels = "labels"
+			gatewayLabel   = "gateway.networking.k8s.io/gateway-name"
+			istioManaged   = "gateway.istio.io/managed"
+			controllerName = "odh-model-controller"
+		)
+
+		kuadrantMonitor := func(namespace string) *monitoringv1.PodMonitor {
+			return &monitoringv1.PodMonitor{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "istio-pod-monitor"},
+				Spec: monitoringv1.PodMonitorSpec{
+					Selector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key: ignoreLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
+					}}},
+					// Shape emitted by the Kuadrant release-v1.4 producer.
+					PodMetricsEndpoints: []monitoringv1.PodMetricsEndpoint{{
+						Path: "/stats/prometheus", Interval: "30s",
+						// OpenShift's PodMonitor CRD defaults the legacy secret reference.
+						HTTPConfigWithProxy: monitoringv1.HTTPConfigWithProxy{HTTPConfig: monitoringv1.HTTPConfig{
+							HTTPConfigWithoutTLS: monitoringv1.HTTPConfigWithoutTLS{BearerTokenSecret: &corev1.SecretKeySelector{}},
+						}},
+						RelabelConfigs: []monitoringv1.RelabelConfig{
+							{Action: "keep", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_container_name"}, Regex: "istio-proxy"},
+							{Action: "keep", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_annotationpresent_prometheus_io_scrape"}},
+							{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_annotation_prometheus_io_port", "__meta_kubernetes_pod_ip"}, TargetLabel: "__address__", Regex: `(\\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})`, Replacement: ptr.To(`[$2]:$1`)},
+							{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_annotation_prometheus_io_port", "__meta_kubernetes_pod_ip"}, TargetLabel: "__address__", Regex: `(\\d+);((([0-9]+?)(\\.|$)){4})`, Replacement: ptr.To(`$2:$1`)},
+							{Action: "labeldrop", Regex: "__meta_kubernetes_pod_label_(.+)"},
+							{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_namespace"}, TargetLabel: "namespace"},
+							{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_name"}, TargetLabel: "pod_name"},
+						},
+					}},
+				},
+			}
+		}
+		createKuadrantMonitor := func(ctx SpecContext) *monitoringv1.PodMonitor {
+			monitor := kuadrantMonitor(testNs)
+			Expect(envTest.Create(ctx, monitor)).To(Succeed())
+			return monitor
+		}
+
+		gatewayDeployment := func(gateway *gatewayapiv1.Gateway) *appsv1.Deployment {
+			selector := map[string]string{gatewayLabel: gateway.Name}
+			return &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: gateway.Name + "-istio", Namespace: gateway.Namespace, Labels: selector, OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "gateway.networking.k8s.io/v1beta1", Kind: "Gateway", Name: gateway.Name, UID: gateway.UID,
+				}}},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: selector},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels:      map[string]string{gatewayLabel: gateway.Name, istioManaged: "istio.io-gateway-controller"},
+							Annotations: map[string]string{"prometheus.io/port": "15020", "prometheus.io/scrape": "true"},
+						},
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{
+							Name: "istio-proxy", Image: "istio/proxyv2:1.27.8",
+							Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 15020, Protocol: corev1.ProtocolTCP}},
+						}}},
+					},
+				},
+			}
+		}
+		// Envtest has no Istio controller; only propagate the label after ODH requests it.
+		renderExclusion := func(ctx SpecContext, deployment *appsv1.Deployment, expected string) {
+			Eventually(func(g Gomega) {
+				var gateway gatewayapiv1.Gateway
+				g.Expect(envTest.Get(ctx, client.ObjectKey{Namespace: deployment.Namespace, Name: deployment.OwnerReferences[0].Name}, &gateway)).To(Succeed())
+				g.Expect(gateway.Spec.Infrastructure).NotTo(BeNil())
+				g.Expect(gateway.Spec.Infrastructure.Labels).To(HaveKeyWithValue(gatewayapiv1.LabelKey(ignoreLabel), gatewayapiv1.LabelValue(expected)))
+			}).Should(Succeed())
+			deployment.Spec.Template.Labels[ignoreLabel] = expected
+			Expect(envTest.Update(ctx, deployment)).To(Succeed())
+		}
+
+		DescribeTable("retains a safe PodMonitor if the exclusion patch fails", func(ctx SpecContext, cleanup bool) {
+			gateway := fixture.ManagedGateway(constants.DefaultGatewayName, constants.DefaultGatewayNamespace, GatewayClassName,
+				fixture.WithGatewayLabels(map[string]string{constants.ODHManaged: "false"}))
+			key := client.ObjectKey{Namespace: gateway.Namespace, Name: constants.GetGatewayPodMonitorName(gateway.Name)}
+			patchErr := errors.New("injected Gateway patch failure")
+			scheme := envTest.Client.Scheme()
+			gateway.UID = "fake-gateway"
+			objects := []client.Object{gateway, kuadrantMonitor(gateway.Namespace), gatewayDeployment(gateway)}
+			if cleanup {
+				gateway.Labels[constants.RhoaiObservabilityLabel] = "false"
+				fixture.WithInfrastructureLabels(ignoreLabel, controllerName)(gateway)
+				objects = append(objects, &monitoringv1.PodMonitor{ObjectMeta: metav1.ObjectMeta{
+					Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{"app.kubernetes.io/managed-by": controllerName},
+				}})
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					var monitor monitoringv1.PodMonitor
+					Expect(c.Get(ctx, key, &monitor)).To(Succeed())
+					if !cleanup {
+						Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+					}
+					return patchErr
+				}}).Build()
+			r := llm.NewGatewayReconciler(c, scheme, events.NewFakeRecorder(1))
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
+			Expect(errors.Is(err, patchErr)).To(BeTrue(), "reconcile error: %v", err)
+			var monitor monitoringv1.PodMonitor
+			Expect(c.Get(ctx, key, &monitor)).To(Succeed())
+			if !cleanup {
+				Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+			}
+		}, Entry("acquiring the exclusion", false), Entry("releasing the exclusion", true))
+
+		It("restores the ODH scrape even if AuthPolicy reconciliation fails", func(ctx SpecContext) {
+			gateway := fixture.ManagedGateway(constants.DefaultGatewayName, constants.DefaultGatewayNamespace, GatewayClassName,
+				fixture.WithInfrastructureLabels(ignoreLabel, controllerName))
+			gateway.UID = "fake-gateway"
+			deployment := gatewayDeployment(gateway)
+			deployment.Spec.Template.Labels[ignoreLabel] = controllerName
+			authErr := errors.New("injected AuthPolicy read failure")
+			scheme := envTest.Client.Scheme()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gateway, kuadrantMonitor(gateway.Namespace), deployment).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kuadrantv1.AuthPolicy); ok {
+						return authErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}).Build()
+			r := llm.NewGatewayReconciler(c, scheme, events.NewFakeRecorder(1))
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
+			Expect(errors.Is(err, authErr)).To(BeTrue(), "reconcile error: %v", err)
+			var monitor monitoringv1.PodMonitor
+			key := client.ObjectKey{Namespace: gateway.Namespace, Name: constants.GetGatewayPodMonitorName(gateway.Name)}
+			Expect(c.Get(ctx, key, &monitor)).To(Succeed())
+			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(BeEmpty())
+		})
+
+		It("should create a filtered PodMonitor when Kuadrant is absent", func(ctx SpecContext) {
 			gatewayName := setupReferencedGateway(ctx)
 
 			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
+			monitor := fixture.WaitForResource(ctx, envTest.Client, testNs, constants.GetGatewayPodMonitorName(gatewayName), &monitoringv1.PodMonitor{})
+			endpoint := monitor.Spec.PodMetricsEndpoints[0]
+			Expect(endpoint.MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+			var gateway gatewayapiv1.Gateway
+			Expect(envTest.Get(ctx, client.ObjectKey{Namespace: testNs, Name: gatewayName}, &gateway)).To(Succeed())
+			if infra := gateway.Spec.Infrastructure; infra != nil {
+				Expect(infra.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
+			}
+			Expect(endpoint.RelabelConfigs).To(ContainElements(
+				HaveField("TargetLabel", "llm_isvc_gateway"), HaveField("TargetLabel", "gateway_name")))
+		})
+
+		DescribeTable("coordinates Kuadrant exclusion without overwriting user labels", func(ctx SpecContext, infrastructure string, userOptOut bool, labelCount int) {
+			createKuadrantMonitor(ctx)
+			gatewayName := pkgtest.GenerateUniqueTestName("scrape-owner")
+			labels := map[string]string{"user-label": "preserved"}
+			if userOptOut {
+				// Kuadrant checks presence, not the label's value.
+				labels[ignoreLabel] = ""
+			}
+			opts := make([]fixture.GatewayOption, 0, 2)
+			opts = append(opts, fixture.WithGatewayLabels(labels), func(gw *gatewayapiv1.Gateway) {
+				switch infrastructure {
+				case "absent":
+					gw.Spec.Infrastructure = nil
+				case "parametersRef":
+					gw.Spec.Infrastructure.ParametersRef = &gatewayapiv1.LocalParametersReference{Kind: "ConfigMap", Name: "gateway-clusterip"}
+				case explicitLabels:
+					gw.Spec.Infrastructure.Annotations = map[gatewayapiv1.AnnotationKey]gatewayapiv1.AnnotationValue{"user-annotation": "preserved"}
+					for key, value := range labels {
+						fixture.WithInfrastructureLabels(key, value)(gw)
+					}
+					for i := len(labels); i < labelCount; i++ {
+						fixture.WithInfrastructureLabels(fmt.Sprintf("user-label-%d", i), "preserved")(gw)
+					}
+				}
+			})
+			gateway := createGateway(ctx, gatewayName, opts...)
+			deployment := gatewayDeployment(gateway)
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			originalInfrastructure := gateway.Spec.Infrastructure.DeepCopy()
+			key := client.ObjectKeyFromObject(gateway)
+			createLLMServiceForGateway(ctx, gatewayName)
+			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
+			expected := controllerName
+			if userOptOut && infrastructure == explicitLabels {
+				expected = ""
+			}
+			canTakeOver := labelCount < 8 || expected == ""
+			verifyLabels := func(g Gomega, enabled bool) {
+				g.Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
+				g.Expect(gateway.Labels).To(HaveKeyWithValue("user-label", "preserved"))
+				if userOptOut {
+					g.Expect(gateway.Labels).To(HaveKeyWithValue(ignoreLabel, ""))
+				} else {
+					g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
+				}
+				// OpenShift disables metadata inheritance; only explicit infrastructure labels reach pods.
+				g.Expect(gateway.Spec.Infrastructure).NotTo(BeNil())
+				if originalInfrastructure != nil {
+					g.Expect(gateway.Spec.Infrastructure.ParametersRef).To(Equal(originalInfrastructure.ParametersRef))
+					g.Expect(gateway.Spec.Infrastructure.Annotations).To(Equal(originalInfrastructure.Annotations))
+				}
+				actual := make(map[string]string)
+				for k, v := range gateway.Spec.Infrastructure.Labels {
+					actual[string(k)] = string(v)
+				}
+				if infrastructure == explicitLabels {
+					for k, v := range originalInfrastructure.Labels {
+						g.Expect(actual).To(HaveKeyWithValue(string(k), string(v)))
+					}
+				}
+				if (enabled && canTakeOver) || expected == "" {
+					g.Expect(actual).To(HaveKeyWithValue(ignoreLabel, expected))
+				} else {
+					g.Expect(actual).NotTo(HaveKey(ignoreLabel))
+				}
+			}
+			if canTakeOver {
+				renderExclusion(ctx, deployment, expected)
+			}
+			Eventually(func(g Gomega) {
+				verifyLabels(g, true)
+				var monitor monitoringv1.PodMonitor
+				g.Expect(envTest.Get(ctx, client.ObjectKey{Namespace: testNs, Name: constants.GetGatewayPodMonitorName(gatewayName)}, &monitor)).To(Succeed())
+				g.Expect(monitor.Spec.PodMetricsEndpoints).To(HaveLen(1))
+				g.Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs == nil).To(Equal(canTakeOver))
+			}).Should(Succeed())
+			// Release only our exclusion when monitoring is disabled.
+			Eventually(func() error {
+				if err := envTest.Get(ctx, key, gateway); err != nil {
+					return err
+				}
+				if gateway.Labels == nil {
+					gateway.Labels = make(map[string]string)
+				}
+				gateway.Labels[constants.RhoaiObservabilityLabel] = "false"
+				return envTest.Update(ctx, gateway)
+			}).Should(Succeed())
+			fixture.VerifyGatewayPodMonitorNotExist(ctx, envTest.Client, testNs, gatewayName)
+			Eventually(func(g Gomega) { verifyLabels(g, false) }).Should(Succeed())
+			Eventually(func() error {
+				if err := envTest.Get(ctx, key, gateway); err != nil {
+					return err
+				}
+				delete(gateway.Labels, constants.RhoaiObservabilityLabel)
+				return envTest.Update(ctx, gateway)
+			}).Should(Succeed())
+			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
+			Eventually(func(g Gomega) { verifyLabels(g, true) }).Should(Succeed())
+		},
+			Entry("absent infrastructure", "absent", false, 0),
+			Entry("empty infrastructure", "empty", false, 0),
+			Entry("parametersRef-only infrastructure", "parametersRef", false, 0),
+			Entry("seven explicit infrastructure labels", explicitLabels, false, 7),
+			Entry("eight explicit infrastructure labels", explicitLabels, false, 8),
+			Entry("preserves user Gateway opt-out", "absent", true, 0),
+			Entry("eight labels including a user infrastructure opt-out", explicitLabels, true, 8),
+		)
+
+		It("does not exclude Kuadrant when the PodMonitor is user-managed", func(ctx SpecContext) {
+			createKuadrantMonitor(ctx)
+			gatewayName := pkgtest.GenerateUniqueTestName("external-monitor")
+			gateway := createGateway(ctx, gatewayName)
+			Expect(envTest.Create(ctx, gatewayDeployment(gateway))).To(Succeed())
+			monitor := &monitoringv1.PodMonitor{ObjectMeta: metav1.ObjectMeta{
+				Name: constants.GetGatewayPodMonitorName(gatewayName), Namespace: testNs,
+			}}
+			Expect(envTest.Create(ctx, monitor)).To(Succeed())
+			createLLMServiceForGateway(ctx, gatewayName)
+			fixture.VerifyGatewayAuthPolicyExists(ctx, envTest.Client, testNs, gatewayName)
+			Consistently(func(g Gomega) {
+				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
+				g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
+				g.Expect(gateway.Spec.Infrastructure == nil || len(gateway.Spec.Infrastructure.Labels) == 0).To(BeTrue())
+			}).Should(Succeed())
+		})
+
+		It("hands off and restores scraping when the Kuadrant monitor changes", func(ctx SpecContext) {
+			gatewayName := setupReferencedGateway(ctx)
+			gatewayKey := client.ObjectKey{Namespace: testNs, Name: gatewayName}
+			monitorKey := client.ObjectKey{Namespace: testNs, Name: constants.GetGatewayPodMonitorName(gatewayName)}
+			var gateway gatewayapiv1.Gateway
+			Expect(envTest.Get(ctx, gatewayKey, &gateway)).To(Succeed())
+			deployment := gatewayDeployment(&gateway)
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			verify := func(full, wantExcluded bool) {
+				Eventually(func(g Gomega) {
+					var gateway gatewayapiv1.Gateway
+					var monitor monitoringv1.PodMonitor
+					g.Expect(envTest.Get(ctx, gatewayKey, &gateway)).To(Succeed())
+					g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+					excluded := gateway.Spec.Infrastructure != nil && gateway.Spec.Infrastructure.Labels[ignoreLabel] == controllerName
+					g.Expect(excluded).To(Equal(wantExcluded))
+					g.Expect(monitor.Spec.PodMetricsEndpoints).To(HaveLen(1))
+					endpoint := monitor.Spec.PodMetricsEndpoints[0]
+					if full {
+						g.Expect(endpoint.MetricRelabelConfigs).To(BeEmpty())
+					} else {
+						g.Expect(endpoint.MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+					}
+					g.Expect(endpoint.RelabelConfigs).To(ContainElements(
+						HaveField("TargetLabel", "llm_isvc_gateway"), HaveField("TargetLabel", "gateway_name")))
+				}).Should(Succeed())
+			}
+			verify(false, false)
+			kuadrant := createKuadrantMonitor(ctx)
+			verify(false, true) // Gateway requested an exclusion, but Istio hasn't rendered it.
+			renderExclusion(ctx, deployment, controllerName)
+			verify(true, true)
+
+			endpoint := kuadrant.Spec.PodMetricsEndpoints[0].DeepCopy()
+			kuadrant.Spec.PodMetricsEndpoints[0] = monitoringv1.PodMetricsEndpoint{Path: endpoint.Path, Port: ptr.To("missing-port")}
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(false, false)
+			kuadrant.Spec.PodMetricsEndpoints[0] = *endpoint.DeepCopy()
+			kuadrant.Spec.Selector.MatchLabels = map[string]string{istioManaged: "istio.io-gateway-controller"}
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(true, true)
+			kuadrant.Spec.PodMetricsEndpoints[0].RelabelConfigs = append(kuadrant.Spec.PodMetricsEndpoints[0].RelabelConfigs,
+				monitoringv1.RelabelConfig{Action: "drop", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_container_name"}, Regex: "istio-proxy"})
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(false, false)
+			kuadrant.Spec.PodMetricsEndpoints[0] = *endpoint
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(true, true)
+			kuadrant.Spec.Selector.MatchLabels = map[string]string{"gateway.networking.k8s.io/managed": "istio.io-gateway-controller"}
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(false, false)
+			kuadrant.Spec.Selector.MatchLabels = nil
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			verify(true, true)
+			Expect(envTest.Delete(ctx, kuadrant)).To(Succeed())
+			verify(false, false)
+		})
+
+		It("returns the scrape to Kuadrant when Istio renames the metrics port", func(ctx SpecContext) {
+			createKuadrantMonitor(ctx)
+			gateway := createGateway(ctx, "overlaid-gateway")
+			deployment := gatewayDeployment(gateway)
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			createLLMServiceForGateway(ctx, gateway.Name)
+			renderExclusion(ctx, deployment, controllerName)
+			monitorKey := client.ObjectKey{Namespace: testNs, Name: constants.GetGatewayPodMonitorName(gateway.Name)}
+			Eventually(func(g Gomega) {
+				var monitor monitoringv1.PodMonitor
+				g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+				g.Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(BeEmpty())
+			}).Should(Succeed())
+			deployment.Spec.Template.Spec.Containers[0].Ports[0].Name = "renamed-metrics"
+			Expect(envTest.Update(ctx, deployment)).To(Succeed())
+			Eventually(func(g Gomega) {
+				var monitor monitoringv1.PodMonitor
+				g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+				g.Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).NotTo(BeEmpty())
+				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
+				g.Expect(gateway.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
+			}).Should(Succeed())
+		})
+
+		It("releases the exclusion when the ODH PodMonitor becomes user-managed", func(ctx SpecContext) {
+			createKuadrantMonitor(ctx)
+			gateway := createGateway(ctx, "relinquished-gateway")
+			deployment := gatewayDeployment(gateway)
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			createLLMServiceForGateway(ctx, gateway.Name)
+			renderExclusion(ctx, deployment, controllerName)
+			monitorKey := client.ObjectKey{Namespace: testNs, Name: constants.GetGatewayPodMonitorName(gateway.Name)}
+			Eventually(func(g Gomega) {
+				var monitor monitoringv1.PodMonitor
+				g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+				g.Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(BeEmpty())
+			}).Should(Succeed())
+			userSelector := map[string]string{"user-label": "other-pods"}
+			Eventually(func() error {
+				var monitor monitoringv1.PodMonitor
+				if err := envTest.Get(ctx, monitorKey, &monitor); err != nil {
+					return err
+				}
+				monitor.Labels[constants.ODHManaged] = "false"
+				monitor.Spec.Selector.MatchLabels = userSelector
+				return envTest.Update(ctx, &monitor)
+			}).Should(Succeed())
+			Eventually(func(g Gomega) {
+				var monitor monitoringv1.PodMonitor
+				g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+				g.Expect(monitor.Spec.Selector.MatchLabels).To(Equal(userSelector))
+				g.Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
+				g.Expect(gateway.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
+			}).Should(Succeed())
 		})
 
 		It("should create PodMonitor with correct owner references", func(ctx SpecContext) {
@@ -555,9 +948,16 @@ var _ = Describe("Gateway Controller", func() {
 		})
 
 		It("should delete PodMonitor when the only referencing LLMInferenceService is stopped", func(ctx SpecContext) {
+			createKuadrantMonitor(ctx)
 			gatewayName := setupReferencedGateway(ctx)
 
 			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
+			gateway := &gatewayapiv1.Gateway{}
+			key := types.NamespacedName{Name: gatewayName, Namespace: testNs}
+			Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
+			deployment := gatewayDeployment(gateway)
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			renderExclusion(ctx, deployment, controllerName)
 
 			Eventually(func() error {
 				llmSvc := &kservev1alpha2.LLMInferenceService{}
@@ -572,6 +972,11 @@ var _ = Describe("Gateway Controller", func() {
 			}).WithContext(ctx).Should(Succeed())
 
 			fixture.VerifyGatewayPodMonitorNotExist(ctx, envTest.Client, testNs, gatewayName)
+			Eventually(func(g Gomega) {
+				g.Expect(envTest.Get(ctx, key, gateway)).To(Succeed())
+				g.Expect(gateway.Labels).NotTo(HaveKey(ignoreLabel))
+				g.Expect(gateway.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(ignoreLabel)))
+			}).Should(Succeed())
 		})
 
 		It("should recreate PodMonitor when deleted", func(ctx SpecContext) {

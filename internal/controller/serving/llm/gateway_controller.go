@@ -18,9 +18,11 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -30,6 +32,7 @@ import (
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	istioclientv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -58,6 +61,16 @@ import (
 	"github.com/opendatahub-io/odh-model-controller/internal/informercache"
 )
 
+// Kuadrant excludes pods carrying this label, regardless of its value. Use a
+// controller-specific value so cleanup preserves opt-outs with other values.
+const gatewayScrapeIgnoreLabel = "istio-prometheus-ignore"
+const gatewayScrapeIgnoreOwner = "odh-model-controller"
+const kuadrantIstioPodMonitorName = "istio-pod-monitor"
+const gatewayPodLabel = "gateway.networking.k8s.io/gateway-name"
+const gatewayMetricsPort = "metrics"
+const gatewayMetricsPortNumber = 15020
+const gatewayMetricsPath = "/stats/prometheus"
+
 // GatewayReconciler reconciles Gateway resources to create EnvoyFilter and AuthPolicy
 // independently of LLMInferenceService lifecycle. This ensures that TLS configuration
 // for Authorino is available even when no models are deployed.
@@ -85,10 +98,11 @@ func NewGatewayReconciler(client client.Client, scheme *runtime.Scheme, recorder
 	}
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=networking.istio.io,resources=envoyfilters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuadrant.io,resources=authpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=podmonitors,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -114,6 +128,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Error(err, "Unable to determine if Gateway is referenced by LLMInferenceService")
 		return ctrl.Result{}, err
 	}
+	// A failed auth reconcile must not prevent restoring or releasing scraping.
+	authErr := r.reconcileGatewayAuth(ctx, logger, gateway, referencedByLLMService)
+	monitoringErr := r.reconcileGatewayMonitoring(ctx, logger, gateway, referencedByLLMService && gateway.Labels[constants.RhoaiObservabilityLabel] != "false")
+	if err := errors.Join(authErr, monitoringErr); err != nil {
+		return ctrl.Result{}, err
+	}
+	logger.V(1).Info("Successfully reconciled Gateway resources")
+	return ctrl.Result{}, nil
+}
+
+func (r *GatewayReconciler) reconcileGatewayAuth(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) error {
 	gatewayInUse := utils.IsAuthorinoTLSBootstrapEnabled(gateway) || referencedByLLMService
 	shouldCreateEnvoyFilter := gatewayInUse && utils.ShouldCreateEnvoyFilterForGateway(gateway)
 	shouldCreateAuthPolicy := gatewayInUse && !utils.IsExplicitlyUnmanaged(gateway) && !utils.IsOwnedByPlatformController(gateway)
@@ -121,41 +146,52 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if shouldCreateEnvoyFilter {
 		if err := r.reconcileEnvoyFilter(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile EnvoyFilter: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	} else {
 		if err := r.deleteEnvoyFilterIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete EnvoyFilter: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	}
 
 	if shouldCreateAuthPolicy {
 		if err := r.reconcileAuthPolicy(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile AuthPolicy: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	} else {
 		if err := r.deleteAuthPolicyIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete AuthPolicy: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	}
 
-	if scrape := gateway.GetLabels()[constants.RhoaiObservabilityLabel]; referencedByLLMService && scrape != "false" {
-		if err := r.reconcileGatewayPodMonitor(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
+	return nil
+}
+
+func (r *GatewayReconciler) reconcileGatewayMonitoring(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, enabled bool) error {
+	if enabled {
+		err := r.reconcileGatewayPodMonitor(ctx, logger, gateway)
+		if meta.IsNoMatchError(err) {
+			// Never leave Kuadrant excluded if our monitoring API is absent.
+			return r.reconcileGatewayScrapeExclusion(ctx, gateway, false)
+		}
+		if err != nil {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway PodMonitor: %v", err)
-			return ctrl.Result{}, err
 		}
-	} else {
-		if err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
-			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete gateway PodMonitor: %v", err)
-			return ctrl.Result{}, err
-		}
+		return err
 	}
 
-	logger.V(1).Info("Successfully reconciled Gateway resources")
-	return ctrl.Result{}, nil
+	// If clearing the exclusion fails, retain the current scraper while retrying.
+	if err := r.reconcileGatewayScrapeExclusion(ctx, gateway, false); err != nil {
+		return err
+	}
+	if err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
+		r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete gateway PodMonitor: %v", err)
+		return err
+	}
+	return nil
 }
 
 func (r *GatewayReconciler) reconcileEnvoyFilter(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) error {
@@ -351,6 +387,114 @@ func (r *GatewayReconciler) deleteAuthPolicyIfManaged(ctx context.Context, logge
 	return nil
 }
 
+// kuadrantScrapeTemplate returns the rendered Istio template only if both monitors
+// can scrape it and the Kuadrant selector honors the exclusion label.
+func (r *GatewayReconciler) kuadrantScrapeTemplate(ctx context.Context, gateway *gatewayapiv1.Gateway) (*corev1.PodTemplateSpec, error) {
+	monitor := &monitoringv1.PodMonitor{}
+	key := client.ObjectKey{Namespace: gateway.Namespace, Name: kuadrantIstioPodMonitorName}
+	if err := r.Client.Get(ctx, key, monitor); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if ns := monitor.Spec.NamespaceSelector; !ns.Any && len(ns.MatchNames) != 0 && !slices.Contains(ns.MatchNames, gateway.Namespace) {
+		return nil, nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&monitor.Spec.Selector)
+	if err != nil || !slices.ContainsFunc(monitor.Spec.Selector.MatchExpressions, func(req metav1.LabelSelectorRequirement) bool {
+		return req.Key == gatewayScrapeIgnoreLabel && req.Operator == metav1.LabelSelectorOpDoesNotExist
+	}) {
+		return nil, nil
+	}
+	template, err := r.gatewayMetricsTemplate(ctx, gateway)
+	if err != nil || template == nil {
+		return nil, err
+	}
+	endpoints := monitor.Spec.PodMetricsEndpoints
+	if len(endpoints) != 1 || !matchesKuadrantEndpoint(endpoints[0], template) {
+		return nil, nil
+	}
+	// Match the labels Istio actually renders, ignoring the marker we manage.
+	podLabels := maps.Clone(template.Labels)
+	delete(podLabels, gatewayScrapeIgnoreLabel)
+	if !selector.Matches(labels.Set(podLabels)) {
+		return nil, nil
+	}
+	return template, nil
+}
+
+func (r *GatewayReconciler) gatewayMetricsTemplate(ctx context.Context, gateway *gatewayapiv1.Gateway) (*corev1.PodTemplateSpec, error) {
+	deployments := &appsv1.DeploymentList{}
+	if err := r.Client.List(ctx, deployments, client.InNamespace(gateway.Namespace), client.MatchingLabels{gatewayPodLabel: gateway.Name}); err != nil {
+		return nil, fmt.Errorf("failed to list Gateway Deployments: %w", err)
+	}
+	var template *corev1.PodTemplateSpec
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		if !slices.ContainsFunc(deployment.OwnerReferences, func(owner metav1.OwnerReference) bool {
+			return owner.UID == gateway.UID && owner.Kind == "Gateway" && owner.Name == gateway.Name
+		}) {
+			continue
+		}
+		if template != nil || !deployment.DeletionTimestamp.IsZero() {
+			return nil, nil
+		}
+		template = &deployment.Spec.Template
+	}
+	if template == nil || template.Labels[gatewayPodLabel] != gateway.Name || template.Labels["gateway.istio.io/managed"] != "istio.io-gateway-controller" {
+		return nil, nil
+	}
+	for _, container := range template.Spec.Containers {
+		if container.Name == "istio-proxy" && slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool {
+			return port.Name == gatewayMetricsPort && port.ContainerPort == gatewayMetricsPortNumber && port.Protocol == corev1.ProtocolTCP
+		}) {
+			return template, nil
+		}
+	}
+	return nil, nil
+}
+
+//nolint:staticcheck // Older PodMonitor CRDs can populate deprecated transport fields.
+func matchesKuadrantEndpoint(endpoint monitoringv1.PodMetricsEndpoint, template *corev1.PodTemplateSpec) bool {
+	hasLegacyPort := endpoint.TargetPort != nil
+	// OpenShift may default an unused bearerTokenSecret to an empty reference.
+	if token := endpoint.BearerTokenSecret; token != nil && token.Name == "" && token.Key == "" {
+		endpoint.BearerTokenSecret = nil
+	}
+	if endpoint.Path != gatewayMetricsPath || ptr.Deref(endpoint.Scheme, "http") != "http" ||
+		hasLegacyPort || len(endpoint.Params) != 0 || len(endpoint.MetricRelabelConfigs) != 0 ||
+		!reflect.DeepEqual(endpoint.HTTPConfigWithProxy, monitoringv1.HTTPConfigWithProxy{}) {
+		return false
+	}
+	if endpoint.Port != nil || endpoint.PortNumber != nil {
+		return len(endpoint.RelabelConfigs) == 0 &&
+			(endpoint.Port != nil && *endpoint.Port == gatewayMetricsPort ||
+				endpoint.Port == nil && *endpoint.PortNumber == gatewayMetricsPortNumber)
+	}
+	// Kuadrant release-v1.4 uses annotation-based address relabeling, rather
+	// than a named port. Accept its target rules, not arbitrary custom relabeling.
+	return template.Annotations["prometheus.io/port"] == "15020" &&
+		template.Annotations["prometheus.io/scrape"] != "" && matchesKuadrantRelabeling(endpoint.RelabelConfigs)
+}
+
+func matchesKuadrantRelabeling(rules []monitoringv1.RelabelConfig) bool {
+	addressSources := []monitoringv1.LabelName{"__meta_kubernetes_pod_annotation_prometheus_io_port", "__meta_kubernetes_pod_ip"}
+	expected := []monitoringv1.RelabelConfig{
+		{Action: "keep", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_container_name"}, Regex: "istio-proxy"},
+		{Action: "keep", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_annotationpresent_prometheus_io_scrape"}},
+		{Action: "replace", SourceLabels: addressSources, TargetLabel: "__address__", Regex: `(\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})`, Replacement: ptr.To(`[$2]:$1`)},
+		{Action: "replace", SourceLabels: addressSources, TargetLabel: "__address__", Regex: `(\d+);((([0-9]+?)(\.|$)){4})`, Replacement: ptr.To(`$2:$1`)},
+		{Action: "labeldrop", Regex: "__meta_kubernetes_pod_label_(.+)"},
+		{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_namespace"}, TargetLabel: "namespace"},
+		{Action: "replace", SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_pod_name"}, TargetLabel: "pod_name"},
+	}
+	return slices.EqualFunc(rules, expected, func(actual, want monitoringv1.RelabelConfig) bool {
+		if want.TargetLabel == "__address__" {
+			// The legacy producer double-escapes backslashes in its address regexes.
+			actual.Regex = strings.ReplaceAll(actual.Regex, `\\`, `\`)
+		}
+		return reflect.DeepEqual(actual, want)
+	})
+}
+
 func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) error {
 	logger.V(1).Info("Reconciling PodMonitor for Gateway")
 
@@ -369,11 +513,45 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 
 	if existing != nil && !utils.IsManagedByOpenDataHub(existing) {
 		logger.V(1).Info("Skipping PodMonitor reconciliation - not managed by odh-model-controller", "name", podMonitorName)
-		return nil
+		return r.reconcileGatewayScrapeExclusion(ctx, gateway, false)
 	}
 
-	desired := r.desiredGatewayPodMonitor(gateway)
+	template, err := r.kuadrantScrapeTemplate(ctx, gateway)
+	if err != nil {
+		return fmt.Errorf("failed to check the gateway scrape handoff: %w", err)
+	}
+	infra := gateway.Spec.Infrastructure
+	excluded := false
+	if infra != nil {
+		_, excluded = infra.Labels[gatewayScrapeIgnoreLabel]
+	}
+	var renderedExclusion bool
+	if template != nil {
+		_, renderedExclusion = template.Labels[gatewayScrapeIgnoreLabel]
+	}
+	if err := r.applyGatewayPodMonitor(ctx, logger, gateway, existing, excluded && renderedExclusion); err != nil {
+		return err
+	}
+	if template == nil {
+		return r.reconcileGatewayScrapeExclusion(ctx, gateway, false)
+	}
+	if excluded {
+		return nil
+	}
+	if infra != nil && len(infra.Labels) >= 8 {
+		logger.V(1).Info("Keeping the filtered PodMonitor because the Gateway infrastructure label map is full")
+		return nil
+	}
+	// The Deployment watch triggers another reconcile once Istio renders the exclusion.
+	return r.reconcileGatewayScrapeExclusion(ctx, gateway, true)
+}
 
+func (r *GatewayReconciler) applyGatewayPodMonitor(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, existing *monitoringv1.PodMonitor, fullScrape bool) error {
+	desired := r.desiredGatewayPodMonitor(gateway)
+	if fullScrape {
+		desired.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs = nil
+	}
+	podMonitorName := desired.Name
 	comparator := comparators.GetPodMonitorComparator()
 	delta := r.deltaProcessor.ComputeDelta(comparator, desired, existing)
 
@@ -402,6 +580,37 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 		}
 	}
 
+	return nil
+}
+
+// reconcileGatewayScrapeExclusion makes our PodMonitor the sole scraper. Explicit
+// infrastructure labels reach pods even when OpenShift disables Gateway metadata
+// inheritance. Updating their source also covers pod replacement.
+func (r *GatewayReconciler) reconcileGatewayScrapeExclusion(ctx context.Context, gateway *gatewayapiv1.Gateway, enabled bool) error {
+	before := gateway.DeepCopy()
+	changed := false
+	if enabled {
+		if gateway.Spec.Infrastructure == nil {
+			gateway.Spec.Infrastructure = &gatewayapiv1.GatewayInfrastructure{}
+		}
+		infra := gateway.Spec.Infrastructure
+		if infra.Labels == nil {
+			infra.Labels = make(map[gatewayapiv1.LabelKey]gatewayapiv1.LabelValue)
+		}
+		if _, exists := infra.Labels[gatewayScrapeIgnoreLabel]; !exists {
+			infra.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
+			changed = true
+		}
+	} else if infra := gateway.Spec.Infrastructure; infra != nil && infra.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+		delete(infra.Labels, gatewayScrapeIgnoreLabel)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if err := r.Client.Patch(ctx, gateway, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to reconcile gateway scrape exclusion: %w", err)
+	}
 	return nil
 }
 
@@ -436,9 +645,6 @@ func (r *GatewayReconciler) deleteGatewayPodMonitorIfManaged(ctx context.Context
 // from inference gateway pods. The llm_isvc_gateway="true" sentinel label is added via
 // relabeling to disambiguate these metrics from unrelated gateways in dashboard queries.
 func (r *GatewayReconciler) desiredGatewayPodMonitor(gateway *gatewayapiv1.Gateway) *monitoringv1.PodMonitor {
-	metricsPort := "metrics"
-	metricsPath := "/stats/prometheus"
-
 	return &monitoringv1.PodMonitor{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      constants.GetGatewayPodMonitorName(gateway.Name),
@@ -453,13 +659,13 @@ func (r *GatewayReconciler) desiredGatewayPodMonitor(gateway *gatewayapiv1.Gatew
 		Spec: monitoringv1.PodMonitorSpec{
 			Selector: metav1.LabelSelector{
 				MatchLabels: map[string]string{
-					"gateway.networking.k8s.io/gateway-name": gateway.Name,
+					gatewayPodLabel: gateway.Name,
 				},
 			},
 			PodMetricsEndpoints: []monitoringv1.PodMetricsEndpoint{
 				{
-					Port: &metricsPort,
-					Path: metricsPath,
+					Port: ptr.To(gatewayMetricsPort),
+					Path: gatewayMetricsPath,
 					// Istio exposes stats on port 15020 via plain HTTP regardless of
 					// whether the gateway listeners use TLS or not.
 					Scheme: ptr.To(monitoringv1.Scheme("http")),
@@ -474,13 +680,11 @@ func (r *GatewayReconciler) desiredGatewayPodMonitor(gateway *gatewayapiv1.Gatew
 							TargetLabel: "llm_isvc_gateway",
 						},
 					},
-					MetricRelabelConfigs: []monitoringv1.RelabelConfig{
-						{
-							SourceLabels: []monitoringv1.LabelName{"__name__"},
-							Regex:        "istio_requests_total|istio_request_duration_milliseconds_(bucket|sum|count)|istio_request_bytes_(bucket|sum|count)|istio_response_bytes_(bucket|sum|count)",
-							Action:       "keep",
-						},
-					},
+					MetricRelabelConfigs: []monitoringv1.RelabelConfig{{
+						SourceLabels: []monitoringv1.LabelName{"__name__"},
+						Regex:        "istio_requests_total|istio_request_duration_milliseconds_(bucket|sum|count)|istio_request_bytes_(bucket|sum|count)|istio_response_bytes_(bucket|sum|count)",
+						Action:       "keep",
+					}},
 				},
 			},
 		},
@@ -983,9 +1187,10 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 			return utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldLabManaged := e.ObjectOld.GetLabels()[constants.ODHManaged]
-			newLabManaged := e.ObjectNew.GetLabels()[constants.ODHManaged]
-			if oldLabManaged != newLabManaged {
+			// Infrastructure label changes affect which labels Istio puts on
+			// pods, even for gateways that opt out of EnvoyFilter management.
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
 				return true
 			}
 			oldAnnManaged := e.ObjectOld.GetAnnotations()[constants.ODHManaged]
@@ -999,11 +1204,6 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 			oldTLS := e.ObjectOld.GetAnnotations()[constants.AuthorinoTLSBootstrapAnnotation]
 			newTLS := e.ObjectNew.GetAnnotations()[constants.AuthorinoTLSBootstrapAnnotation]
 			if oldTLS != newTLS {
-				return true
-			}
-			oldScrape := e.ObjectOld.GetLabels()[constants.RhoaiObservabilityLabel]
-			newScrape := e.ObjectNew.GetLabels()[constants.RhoaiObservabilityLabel]
-			if oldScrape != newScrape {
 				return true
 			}
 			return utils.ShouldCreateEnvoyFilterForGateway(e.ObjectNew.(*gatewayapiv1.Gateway))
@@ -1038,7 +1238,26 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 		builder = builder.Owns(&kuadrantv1.AuthPolicy{}, ctrlbuilder.WithPredicates(managedPredicate))
 	}
 	if isPodMonitorAvailable {
-		builder = builder.Owns(&monitoringv1.PodMonitor{}, ctrlbuilder.WithPredicates(managedPredicate))
+		podMonitorPredicate := managedPredicate
+		podMonitorPredicate.UpdateFunc = func(e event.UpdateEvent) bool {
+			return utils.IsManagedByOpenDataHub(e.ObjectOld) || utils.IsManagedByOpenDataHub(e.ObjectNew)
+		}
+		builder = builder.Owns(&appsv1.Deployment{}, ctrlbuilder.MatchEveryOwner, ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{})).
+			Owns(&monitoringv1.PodMonitor{}, ctrlbuilder.WithPredicates(podMonitorPredicate)).
+			Watches(&monitoringv1.PodMonitor{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+				gateways := &gatewayapiv1.GatewayList{}
+				if err := r.Client.List(ctx, gateways, client.InNamespace(obj.GetNamespace())); err != nil {
+					log.FromContext(ctx).Error(err, "Failed to list Gateways for Kuadrant PodMonitor change")
+					return nil
+				}
+				requests := make([]reconcile.Request, 0, len(gateways.Items))
+				for i := range gateways.Items {
+					requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gateways.Items[i])})
+				}
+				return requests
+			}), ctrlbuilder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				return obj.GetName() == kuadrantIstioPodMonitorName
+			}), predicate.GenerationChangedPredicate{}))
 	}
 
 	return builder.
