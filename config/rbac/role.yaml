@@ -23,15 +23,11 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - endpoints
   - namespaces
   - pods
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ""
