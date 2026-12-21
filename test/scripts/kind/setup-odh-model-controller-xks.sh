@@ -6,33 +6,84 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CLUSTER_NAME="${CLUSTER_NAME:-odh-model-controller-xks}"
 IMAGE="${IMAGE:-odh-model-controller:xks-smoke}"
+SERVER_IMAGE="${SERVER_IMAGE:-}"
 NAMESPACE="${NAMESPACE:-opendatahub}"
 KIND_CONFIG="${KIND_CONFIG:-${ROOT}/test/config/kind-xks-config.yaml}"
 CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.16.0}"
 KEEP_CLUSTER="${KEEP_CLUSTER:-false}"
-
-if [[ "${KEEP_CLUSTER}" != "true" ]]; then
-  trap 'kind delete cluster --name "${CLUSTER_NAME}" >/dev/null 2>&1 || true' EXIT
-fi
+SKIP_BUILD="${SKIP_BUILD:-false}"
 
 log() { printf '==> %s\n' "$*"; }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+assert_deployment_image() {
+  local deployment="$1" container="$2" expected="$3" actual
+  actual="$(kubectl -n "${NAMESPACE}" get deployment "${deployment}" \
+    -o jsonpath="{.spec.template.spec.containers[?(@.name==\"${container}\")].image}")"
+  [[ "${actual}" == "${expected}" ]] \
+    || fail "deployment/${deployment} container ${container} uses '${actual}', expected '${expected}'"
+}
+
+assert_pod_images() {
+  local deployment="$1" expected="$2" selector images image
+  selector="$(kubectl -n "${NAMESPACE}" get deployment "${deployment}" \
+    -o go-template='{{range $k,$v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')"
+  selector="${selector%,}"
+  [[ -n "${selector}" ]] || fail "deployment/${deployment} has no label selector"
+  images="$(kubectl -n "${NAMESPACE}" get pods -l "${selector}" \
+    -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{range .spec.containers}}{{.image}}{{"\n"}}{{end}}{{end}}{{end}}')"
+  [[ -n "${images}" ]] || fail "no running pods match deployment/${deployment} selector '${selector}'"
+  while IFS= read -r image; do
+    [[ -z "${image}" ]] && continue
+    [[ "${image}" == "${expected}" ]] \
+      || fail "pod for deployment/${deployment} uses '${image}', expected '${expected}'"
+  done <<< "${images}"
+}
 
 need() { command -v "$1" >/dev/null 2>&1 || fail "$1 is required"; }
 need kind
 need docker
 need kubectl
 
+if [[ "${SKIP_BUILD}" == "true" ]]; then
+  docker image inspect "${IMAGE}" >/dev/null 2>&1 \
+    || fail "prebuilt controller image ${IMAGE} does not exist (set SKIP_BUILD=false to build it)"
+  if [[ -n "${SERVER_IMAGE}" ]]; then
+    docker image inspect "${SERVER_IMAGE}" >/dev/null 2>&1 \
+      || fail "prebuilt model-serving-api image ${SERVER_IMAGE} does not exist (set SKIP_BUILD=false to build it)"
+  fi
+fi
+
+if [[ "${KEEP_CLUSTER}" != "true" ]]; then
+  trap 'kind delete cluster --name "${CLUSTER_NAME}" >/dev/null 2>&1 || true' EXIT
+fi
+
 log "Creating single-node Kind cluster ${CLUSTER_NAME}"
 kind delete cluster --name "${CLUSTER_NAME}" >/dev/null 2>&1 || true
 kind create cluster --name "${CLUSTER_NAME}" --config "${KIND_CONFIG}"
 kubectl wait --for=condition=Ready nodes --all --timeout=180s
 
-log "Building controller image ${IMAGE}"
-docker build -t "${IMAGE}" -f "${ROOT}/Containerfile" "${ROOT}"
+if [[ "${SKIP_BUILD}" == "true" ]]; then
+  log "Using prebuilt controller image ${IMAGE}"
+else
+  log "Building controller image ${IMAGE}"
+  docker build -t "${IMAGE}" -f "${ROOT}/Containerfile" "${ROOT}"
+fi
+
+if [[ -n "${SERVER_IMAGE}" ]]; then
+  if [[ "${SKIP_BUILD}" == "true" ]]; then
+    log "Using prebuilt model-serving-api image ${SERVER_IMAGE}"
+  else
+    log "Building model-serving-api image ${SERVER_IMAGE}"
+    docker build -t "${SERVER_IMAGE}" -f "${ROOT}/Containerfile.server" "${ROOT}"
+  fi
+fi
 
 log "Loading image into Kind"
 kind load docker-image "${IMAGE}" --name "${CLUSTER_NAME}"
+if [[ -n "${SERVER_IMAGE}" ]]; then
+  kind load docker-image "${SERVER_IMAGE}" --name "${CLUSTER_NAME}"
+fi
 
 log "Installing cert-manager ${CERT_MANAGER_VERSION}"
 kubectl create namespace cert-manager --dry-run=client -o yaml | kubectl apply -f -
@@ -56,9 +107,22 @@ kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply
 
 log "Rendering and applying xKS overlay"
 kubectl kustomize "${ROOT}/config/overlays/xks" \
-  | sed -E "s|(image: ).*odh-model-controller[^[:space:]]*|\\1${IMAGE}|" \
   | sed 's|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|' \
   | kubectl apply -f -
+
+log "Replacing the controller image via its Deployment and container names"
+kubectl -n "${NAMESPACE}" set image deployment/odh-model-controller "manager=${IMAGE}"
+assert_deployment_image odh-model-controller manager "${IMAGE}"
+
+if [[ -n "${SERVER_IMAGE}" ]]; then
+  log "Replacing the model-serving-api via its Deployment and container names"
+  server_container="$(kubectl -n "${NAMESPACE}" get deployment model-serving-api \
+    -o jsonpath='{.spec.template.spec.containers[?(@.name=="server")].name}')"
+  [[ -n "${server_container}" ]] || fail "deployment/model-serving-api has no server container"
+  kubectl -n "${NAMESPACE}" set image deployment/model-serving-api \
+    "${server_container}=${SERVER_IMAGE}"
+  assert_deployment_image model-serving-api "${server_container}" "${SERVER_IMAGE}"
+fi
 
 kubectl patch deployment odh-model-controller -n "${NAMESPACE}" --type=json -p='[
   {"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--health-probe-bind-address=:8081"]},
@@ -78,6 +142,9 @@ kubectl wait --for=condition=Ready \
 
 log "Waiting for model-serving-api deployment"
 kubectl -n "${NAMESPACE}" rollout status deployment/model-serving-api --timeout=180s
+if [[ -n "${SERVER_IMAGE}" ]]; then
+  assert_pod_images model-serving-api "${SERVER_IMAGE}"
+fi
 
 log "Waiting for cert-manager to inject webhook CA bundle"
 deadline=$((SECONDS + 120))
@@ -95,6 +162,7 @@ done
 
 log "Waiting for controller deployment"
 kubectl -n "${NAMESPACE}" rollout status deployment/odh-model-controller --timeout=180s
+assert_pod_images odh-model-controller "${IMAGE}"
 
 log "Checking controller logs for xKS mode"
 CONTROLLER_LOGS="$(kubectl -n "${NAMESPACE}" logs deployment/odh-model-controller -c manager --tail=200 2>/dev/null || true)"
