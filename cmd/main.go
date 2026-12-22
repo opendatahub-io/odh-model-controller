@@ -30,6 +30,7 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	templatev1client "github.com/openshift/client-go/template/clientset/versioned"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -234,6 +235,9 @@ func createManager(cfg *rest.Config, metricsAddr, probeAddr string,
 		Cache: cache.Options{
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
+				&appsv1.Deployment{}: {Label: labels.SelectorFromSet(labels.Set{
+					constants.IstioManagedLabel: constants.OpenShiftGatewayDeploymentManager,
+				})},
 				// Cache only ODH-managed ConfigMaps. External ConfigMaps use
 				// narrow metadata-only sources in the controllers that consume them.
 				&corev1.ConfigMap{}: {
@@ -418,6 +422,7 @@ func setupLLMInferenceServiceReconciler(mgr ctrl.Manager) error {
 func setupGatewayReconciler(mgr ctrl.Manager) error {
 	reconciler := llmcontroller.NewGatewayReconciler(
 		mgr.GetClient(),
+		mgr.GetAPIReader(),
 		mgr.GetScheme(),
 		mgr.GetEventRecorder("GatewayAuthBootstrap"),
 	)

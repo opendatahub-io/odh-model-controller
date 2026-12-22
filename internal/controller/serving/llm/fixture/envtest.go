@@ -65,6 +65,7 @@ func SetupTestEnv() (*pkgtest.Client, *events.FakeRecorder) {
 	gatewayCtrlFunc := func(mgr ctrl.Manager, cfg *rest.Config) error {
 		reconciler := llmcontroller.NewGatewayReconciler(
 			mgr.GetClient(),
+			mgr.GetAPIReader(),
 			mgr.GetScheme(),
 			fakeRecorder,
 		)

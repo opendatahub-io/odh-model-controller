@@ -170,6 +170,10 @@ const (
 	DefaultGatewayName      = "openshift-ai-inference"
 	DefaultGatewayNamespace = "openshift-ingress"
 
+	// The OpenShift controller uses this value on Deployments, not pod templates.
+	IstioManagedLabel                 = "gateway.istio.io/managed"
+	OpenShiftGatewayDeploymentManager = "openshift.io-gateway-controller-v1"
+
 	// AuthorinoTLSBootstrapAnnotation is a Gateway annotation that enables EnvoyFilter creation
 	// for Authorino TLS bootstrap even when the gateway has opendatahub.io/managed=false.
 	// This allows configuring TLS between the gateway and Authorino without creating AuthPolicies.

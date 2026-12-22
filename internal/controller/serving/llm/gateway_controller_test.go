@@ -20,6 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"time"
 
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
@@ -28,6 +31,10 @@ import (
 	. "github.com/onsi/gomega"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	istioclientv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -541,6 +548,128 @@ var _ = Describe("Gateway Controller", func() {
 	})
 
 	Context("Gateway PodMonitor", func() {
+		const exclusion = "istio-prometheus-ignore"
+		const exclusionOwner = "odh-model-controller"
+		rhclMonitor := func(namespace string) *monitoringv1.PodMonitor {
+			data, err := os.ReadFile("testdata/rhcl-1.4.3-istio-podmonitor-spec.json")
+			Expect(err).NotTo(HaveOccurred())
+			m := &monitoringv1.PodMonitor{ObjectMeta: metav1.ObjectMeta{Name: "istio-pod-monitor", Namespace: namespace}}
+			Expect(json.Unmarshal(data, &m.Spec)).To(Succeed())
+			return m
+		}
+		istioDeployment := func(gw *gatewayapiv1.Gateway) *appsv1.Deployment {
+			labels := map[string]string{"gateway.networking.k8s.io/gateway-name": gw.Name}
+			return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: gw.Name, Namespace: gw.Namespace,
+				Labels:          map[string]string{constants.IstioManagedLabel: constants.OpenShiftGatewayDeploymentManager},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: gatewayapiv1.GroupVersion.String(), Kind: "Gateway", Name: gw.Name, UID: gw.UID}}},
+				Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}, Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"gateway.networking.k8s.io/gateway-name": gw.Name, constants.IstioManagedLabel: "istio.io-gateway-controller"},
+						Annotations: map[string]string{"prometheus.io/port": "15020", "prometheus.io/scrape": "true"}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "istio-proxy", Image: "istio/proxyv2:1.27.8", Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 15020, Protocol: corev1.ProtocolTCP}}}}},
+				}},
+			}
+		}
+
+		It("hands off and releases the named Gateway scrape on monitor and Deployment events", func(ctx SpecContext) {
+			key := client.ObjectKey{Namespace: constants.DefaultGatewayNamespace, Name: constants.DefaultGatewayName}
+			monitorKey := client.ObjectKey{Namespace: key.Namespace, Name: constants.GetGatewayPodMonitorName(key.Name)}
+			var gw gatewayapiv1.Gateway
+			Expect(envTest.Get(ctx, key, &gw)).To(Succeed())
+			deployment := istioDeployment(&gw)
+			kuadrant := rhclMonitor(key.Namespace)
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(client.IgnoreNotFound(envTest.Delete(ctx, kuadrant))).To(Succeed())
+				Expect(client.IgnoreNotFound(envTest.Delete(ctx, deployment))).To(Succeed())
+				Expect(envTest.Get(ctx, key, &gw)).To(Succeed())
+				delete(gw.Labels, constants.RhoaiObservabilityLabel)
+				Expect(envTest.Update(ctx, &gw)).To(Succeed())
+			})
+			checkFilter := func(filtered bool) {
+				Eventually(func(g Gomega) {
+					var m monitoringv1.PodMonitor
+					g.Expect(envTest.Get(ctx, monitorKey, &m)).To(Succeed())
+					g.Expect(m.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs != nil).To(Equal(filtered))
+				}).WithContext(ctx).Should(Succeed())
+			}
+			checkMarker := func(present bool) {
+				Eventually(func(g Gomega) {
+					g.Expect(envTest.Get(ctx, key, &gw)).To(Succeed())
+					infra := gw.Spec.Infrastructure
+					g.Expect(infra != nil && infra.Labels[exclusion] == exclusionOwner).To(Equal(present))
+				}).WithContext(ctx).Should(Succeed())
+			}
+			Expect(envTest.Create(ctx, deployment)).To(Succeed())
+			checkFilter(true)
+			checkMarker(false)
+			Expect(envTest.Create(ctx, kuadrant)).To(Succeed())
+			checkMarker(true)
+			checkFilter(true)
+			deployment.Spec.Template.Labels[exclusion] = exclusionOwner
+			Expect(envTest.Update(ctx, deployment)).To(Succeed())
+			checkFilter(false)
+			kuadrant.Spec.PodMetricsEndpoints[0].Path = "/incompatible"
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			checkMarker(false)
+			checkFilter(true)
+			kuadrant.Spec.PodMetricsEndpoints[0].Path = "/stats/prometheus"
+			Expect(envTest.Update(ctx, kuadrant)).To(Succeed())
+			checkMarker(true)
+			checkFilter(false)
+			if gw.Labels == nil {
+				gw.Labels = map[string]string{}
+			}
+			gw.Labels[constants.RhoaiObservabilityLabel] = "false"
+			Expect(envTest.Update(ctx, &gw)).To(Succeed())
+			checkMarker(false)
+			deployment.Spec.Template.Spec.Containers[0].Ports = nil
+			Expect(envTest.Update(ctx, deployment)).To(Succeed())
+			// Complete a cleanup attempt against the excluded, now ineligible template.
+			reconciler := llm.NewGatewayReconciler(envTest.Client, envTest.Client, envTest.Client.Scheme(), events.NewFakeRecorder(1))
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			delete(deployment.Spec.Template.Labels, exclusion)
+			Expect(envTest.Update(ctx, deployment)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(envTest.Get(ctx, monitorKey, &monitoringv1.PodMonitor{}))
+			}).WithContext(ctx).WithTimeout(5 * time.Second).Should(BeTrue())
+		})
+
+		DescribeTable("keeps gateway metrics filtered when it cannot own the handoff", func(ctx SpecContext, labelCount int, marker string, patchFails bool) {
+			gw := fixture.ManagedGateway(constants.DefaultGatewayName, constants.DefaultGatewayNamespace, "openshift-default")
+			gw.UID = "handoff-guard-gateway"
+			if marker != "" {
+				fixture.WithInfrastructureLabels(exclusion, marker)(gw)
+			}
+			for i := range labelCount {
+				fixture.WithInfrastructureLabels(fmt.Sprintf("user-%d", i), "preserved")(gw)
+			}
+			d := istioDeployment(gw)
+			if marker != "" {
+				d.Spec.Template.Labels[exclusion] = marker
+			}
+			patches := 0
+			patchErr := errors.New("injected exclusion patch failure")
+			scheme := envTest.Client.Scheme()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, rhclMonitor(gw.Namespace), d).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					patches++
+					return patchErr
+				}}).Build()
+			r := llm.NewGatewayReconciler(c, c, scheme, events.NewFakeRecorder(1))
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
+			if patchFails {
+				Expect(err).To(MatchError(patchErr))
+				Expect(patches).To(Equal(1))
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(patches).To(BeZero())
+			}
+			var m monitoringv1.PodMonitor
+			Expect(c.Get(ctx, client.ObjectKey{Namespace: gw.Namespace, Name: constants.GetGatewayPodMonitorName(gw.Name)}, &m)).To(Succeed())
+			Expect(m.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+		}, Entry("eight occupied labels", 8, "", false), Entry("user exclusion", 0, "user", false), Entry("patch failure", 7, "", true))
+
 		It("reconciles the PodMonitor despite an AuthPolicy read error", func(ctx SpecContext) {
 			gateway := fixture.ManagedGateway(constants.DefaultGatewayName, constants.DefaultGatewayNamespace, GatewayClassName)
 			gateway.UID = "auth-error-gateway"
@@ -553,7 +682,7 @@ var _ = Describe("Gateway Controller", func() {
 					}
 					return c.Get(ctx, key, obj, opts...)
 				}}).Build()
-			r := llm.NewGatewayReconciler(c, scheme, events.NewFakeRecorder(1))
+			r := llm.NewGatewayReconciler(c, c, scheme, events.NewFakeRecorder(1))
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
 			Expect(err).To(MatchError(authErr))
 			var monitor monitoringv1.PodMonitor
@@ -562,10 +691,15 @@ var _ = Describe("Gateway Controller", func() {
 			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
 		})
 
-		It("should create PodMonitor when gateway is referenced by LLMInferenceService", func(ctx SpecContext) {
-			gatewayName := setupReferencedGateway(ctx)
-
-			fixture.VerifyGatewayPodMonitorExists(ctx, envTest.Client, testNs, gatewayName)
+		It("keeps the existing filtered PodMonitor for a custom Gateway", func(ctx SpecContext) {
+			Expect(envTest.Create(ctx, rhclMonitor(testNs))).To(Succeed())
+			gw := createGateway(ctx, "custom-gateway", fixture.WithClassName("openshift-default"))
+			Expect(envTest.Create(ctx, istioDeployment(gw))).To(Succeed())
+			createLLMServiceForGateway(ctx, gw.Name)
+			monitor := fixture.WaitForResource(ctx, envTest.Client, testNs, constants.GetGatewayPodMonitorName(gw.Name), &monitoringv1.PodMonitor{})
+			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gw), gw)).To(Succeed())
+			Expect(gw.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(exclusion)))
 		})
 
 		It("should create PodMonitor with correct owner references", func(ctx SpecContext) {
