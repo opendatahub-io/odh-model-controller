@@ -205,6 +205,11 @@ func createManager(cfg *rest.Config, metricsAddr, probeAddr string,
 		metricsServerOptions.CertDir = "/tmp/k8s-metrics-server/metrics-certs"
 	}
 
+	deploymentSelector, err := labels.Parse(constants.IstioGatewayDeploymentSelector)
+	if err != nil {
+		setupLog.Error(err, "invalid Istio Deployment selector")
+		os.Exit(1)
+	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
@@ -235,9 +240,7 @@ func createManager(cfg *rest.Config, metricsAddr, probeAddr string,
 		Cache: cache.Options{
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
-				&appsv1.Deployment{}: {Label: labels.SelectorFromSet(labels.Set{
-					constants.IstioManagedLabel: constants.OpenShiftGatewayDeploymentManager,
-				})},
+				&appsv1.Deployment{}: {Label: deploymentSelector},
 				// Cache only ODH-managed ConfigMaps. External ConfigMaps use
 				// narrow metadata-only sources in the controllers that consume them.
 				&corev1.ConfigMap{}: {
