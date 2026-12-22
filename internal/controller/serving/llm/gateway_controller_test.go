@@ -691,16 +691,71 @@ var _ = Describe("Gateway Controller", func() {
 			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
 		})
 
-		It("keeps the existing filtered PodMonitor for a custom Gateway", func(ctx SpecContext) {
-			Expect(envTest.Create(ctx, rhclMonitor(testNs))).To(Succeed())
-			gw := createGateway(ctx, "custom-gateway", fixture.WithClassName("openshift-default"))
-			Expect(envTest.Create(ctx, istioDeployment(gw))).To(Succeed())
-			createLLMServiceForGateway(ctx, gw.Name)
-			monitor := fixture.WaitForResource(ctx, envTest.Client, testNs, constants.GetGatewayPodMonitorName(gw.Name), &monitoringv1.PodMonitor{})
-			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
-			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gw), gw)).To(Succeed())
-			Expect(gw.Spec.Infrastructure.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(exclusion)))
-		})
+		DescribeTable("hands off a custom Istio Gateway and safely releases it",
+			func(ctx SpecContext, explicitInfrastructure bool, optOut func(*gatewayapiv1.Gateway)) {
+				gw := createGateway(ctx, "custom-gateway", fixture.WithClassName("istio"), func(gw *gatewayapiv1.Gateway) {
+					gw.Annotations = map[string]string{constants.AuthorinoTLSBootstrapAnnotation: "true"}
+					if explicitInfrastructure {
+						gw.Labels = map[string]string{"app": "gateway"}
+						fixture.WithInfrastructureLabels("user-label", "preserved")(gw)
+					}
+				})
+				key := client.ObjectKeyFromObject(gw)
+				monitorKey := client.ObjectKey{Namespace: key.Namespace, Name: constants.GetGatewayPodMonitorName(key.Name)}
+				deployment := istioDeployment(gw)
+				deployment.Labels[constants.IstioManagedLabel] = constants.IstioGatewayDeploymentManager
+				Expect(envTest.Create(ctx, deployment)).To(Succeed())
+				createLLMServiceForGateway(ctx, gw.Name)
+				checkFilter := func(g Gomega, wantFiltered bool) {
+					var monitor monitoringv1.PodMonitor
+					g.Expect(envTest.Get(ctx, monitorKey, &monitor)).To(Succeed())
+					filters := monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs
+					if wantFiltered {
+						g.Expect(filters).To(ConsistOf(HaveField("Action", "keep")))
+					} else {
+						g.Expect(filters).To(BeEmpty())
+					}
+				}
+				Eventually(func(g Gomega) { checkFilter(g, true) }).WithContext(ctx).Should(Succeed())
+				Expect(envTest.Create(ctx, rhclMonitor(key.Namespace))).To(Succeed())
+				Eventually(func(g Gomega) {
+					g.Expect(envTest.Get(ctx, key, gw)).To(Succeed())
+					g.Expect(gw.Spec.Infrastructure).NotTo(BeNil())
+					g.Expect(gw.Spec.Infrastructure.Labels).To(HaveKeyWithValue(gatewayapiv1.LabelKey(exclusion), gatewayapiv1.LabelValue(exclusionOwner)))
+				}).WithContext(ctx).Should(Succeed())
+				deployment.Spec.Template.Labels[exclusion] = exclusionOwner
+				Expect(envTest.Update(ctx, deployment)).To(Succeed())
+				Eventually(func(g Gomega) { checkFilter(g, false) }).WithContext(ctx).Should(Succeed())
+
+				Expect(envTest.Get(ctx, key, gw)).To(Succeed())
+				optOut(gw)
+				Expect(envTest.Update(ctx, gw)).To(Succeed())
+				filteredAndReleased := func(g Gomega) {
+					g.Expect(envTest.Get(ctx, key, gw)).To(Succeed())
+					if infra := gw.Spec.Infrastructure; infra != nil {
+						g.Expect(infra.Labels).NotTo(HaveKey(gatewayapiv1.LabelKey(exclusion)))
+					}
+					checkFilter(g, true)
+				}
+				Eventually(filteredAndReleased).WithContext(ctx).Should(Succeed())
+				delete(deployment.Spec.Template.Labels, exclusion)
+				Expect(envTest.Update(ctx, deployment)).To(Succeed())
+				Consistently(filteredAndReleased).WithContext(ctx).Should(Succeed())
+				if explicitInfrastructure {
+					Expect(gw.Spec.Infrastructure.Labels).To(HaveKeyWithValue(gatewayapiv1.LabelKey("user-label"), gatewayapiv1.LabelValue("preserved")))
+				}
+			},
+			Entry("when top-level labels could be inherited", false, func(gw *gatewayapiv1.Gateway) {
+				gw.Labels = map[string]string{"app": "gateway"}
+			}),
+			Entry("when marked unmanaged", true, func(gw *gatewayapiv1.Gateway) {
+				gw.Annotations[constants.ODHManaged] = "false"
+			}),
+			Entry("when owned by a GatewayConfig even with TLS bootstrap enabled", true, func(gw *gatewayapiv1.Gateway) {
+				controller := true
+				gw.OwnerReferences = []metav1.OwnerReference{{APIVersion: "services.platform.opendatahub.io/v1alpha1", Kind: "GatewayConfig", Name: "platform", UID: "platform", Controller: &controller}}
+			}),
+		)
 
 		It("should create PodMonitor with correct owner references", func(ctx SpecContext) {
 			gatewayName := setupReferencedGateway(ctx)

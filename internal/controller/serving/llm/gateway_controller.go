@@ -396,11 +396,15 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 	}
 
 	var template *corev1.PodTemplateSpec
-	if isHandoffGateway(gateway) && gateway.Spec.GatewayClassName == "openshift-default" &&
-		!utils.IsExplicitlyUnmanaged(gateway) && !utils.IsOwnedByPlatformController(gateway) {
+	if allowsGatewayScrapeHandoff(gateway) {
 		template, err = kuadrantScrapeTemplate(ctx, r.apiReader, gateway)
 		if err != nil {
 			return err
+		}
+		if template != nil {
+			if value, present := template.Labels[gatewayScrapeIgnoreLabel]; present && value != gatewayScrapeIgnoreOwner {
+				template = nil // Preserve an exclusion applied outside this controller.
+			}
 		}
 	}
 	desired := r.desiredGatewayPodMonitor(gateway)
@@ -448,8 +452,26 @@ func (r *GatewayReconciler) applyGatewayPodMonitor(ctx context.Context, logger l
 
 const gatewayScrapeIgnoreOwner = "odh-model-controller"
 
-func isHandoffGateway(gateway client.Object) bool {
-	return gateway.GetNamespace() == constants.DefaultGatewayNamespace && gateway.GetName() == constants.DefaultGatewayName
+func allowsGatewayScrapeHandoff(gateway *gatewayapiv1.Gateway) bool {
+	if utils.IsExplicitlyUnmanaged(gateway) || utils.IsOwnedByPlatformController(gateway) {
+		return false
+	}
+	if gateway.Namespace == constants.DefaultGatewayNamespace && gateway.Name == constants.DefaultGatewayName {
+		return gateway.Spec.GatewayClassName == "openshift-default"
+	}
+	if len(gateway.Labels) == 0 {
+		return true
+	}
+	// Self-managed Istio can inherit top-level labels when infrastructure.labels
+	// is unset. Our marker must not be the label that switches off inheritance.
+	if infra := gateway.Spec.Infrastructure; infra != nil {
+		for key, value := range infra.Labels {
+			if key != gatewayScrapeIgnoreLabel || value != gatewayScrapeIgnoreOwner {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ownsGatewayScrapeExclusion(gateway *gatewayapiv1.Gateway) bool {
@@ -457,7 +479,7 @@ func ownsGatewayScrapeExclusion(gateway *gatewayapiv1.Gateway) bool {
 }
 
 func (r *GatewayReconciler) setGatewayScrapeExclusion(ctx context.Context, gateway *gatewayapiv1.Gateway, enable bool) error {
-	if !isHandoffGateway(gateway) || (!enable && !ownsGatewayScrapeExclusion(gateway)) {
+	if !enable && !ownsGatewayScrapeExclusion(gateway) {
 		return nil
 	}
 	before := gateway.DeepCopy()
@@ -501,22 +523,18 @@ func (r *GatewayReconciler) deleteGatewayPodMonitorIfManaged(ctx context.Context
 		return ctrl.Result{}, nil
 	}
 
-	var opts []client.DeleteOption
-	if isHandoffGateway(gateway) {
-		deployments, err := gatewayDeployments(ctx, r.apiReader, gateway)
-		if err != nil {
-			return ctrl.Result{}, err
+	deployments, err := gatewayDeployments(ctx, r.apiReader, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range deployments {
+		if deployments[i].Spec.Template.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+			// Retry even if the Deployment is outside the filtered watch.
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		for i := range deployments {
-			if deployments[i].Spec.Template.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
-				// Retry even if the Deployment is outside the filtered watch.
-				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-			}
-		}
-		opts = append(opts, client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion})
 	}
 	logger.Info("Deleting PodMonitor", "name", podMonitorName)
-	return ctrl.Result{}, r.Delete(ctx, existing, opts...)
+	return ctrl.Result{}, r.Delete(ctx, existing, client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion})
 }
 
 // desiredGatewayPodMonitor returns the desired PodMonitor for scraping Istio/Envoy metrics
@@ -1067,10 +1085,11 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 
 	gatewayPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			return isHandoffGateway(e.Object) || utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
+			return isPodMonitorAvailable || utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if isHandoffGateway(e.ObjectNew) && (e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+			if isPodMonitorAvailable && (e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
 				!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())) {
 				return true
 			}
@@ -1131,26 +1150,20 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 	if isPodMonitorAvailable {
 		podMonitorPredicate := managedPredicate
 		podMonitorPredicate.UpdateFunc = func(e event.UpdateEvent) bool {
-			return utils.IsManagedByOpenDataHub(e.ObjectNew) ||
-				(e.ObjectOld.GetNamespace() == constants.DefaultGatewayNamespace && e.ObjectOld.GetName() == constants.GetGatewayPodMonitorName(constants.DefaultGatewayName) &&
-					utils.IsManagedByOpenDataHub(e.ObjectOld))
+			return utils.IsManagedByOpenDataHub(e.ObjectNew) || utils.IsManagedByOpenDataHub(e.ObjectOld)
 		}
-		request := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: constants.DefaultGatewayNamespace, Name: constants.DefaultGatewayName}}
+		kuadrantMonitor := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return obj.GetName() == kuadrantIstioPodMonitorName
+		})
+		deploymentChanged := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())
+		}}
 		builder = builder.Owns(&monitoringv1.PodMonitor{}, ctrlbuilder.WithPredicates(podMonitorPredicate)).
-			Watches(&monitoringv1.PodMonitor{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
-				if obj.GetNamespace() == request.Namespace && obj.GetName() == kuadrantIstioPodMonitorName {
-					return []reconcile.Request{request}
-				}
-				return nil
-			}), ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{})).
-			Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
-				if obj.GetNamespace() == request.Namespace && slices.ContainsFunc(obj.GetOwnerReferences(), func(owner metav1.OwnerReference) bool {
-					return owner.Kind == gatewayKind && owner.Name == request.Name
-				}) {
-					return []reconcile.Request{request}
-				}
-				return nil
-			}), ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			Watches(&monitoringv1.PodMonitor{}, handler.EnqueueRequestsFromMapFunc(r.enqueueGatewaysForKuadrantMonitor),
+				ctrlbuilder.WithPredicates(kuadrantMonitor, predicate.GenerationChangedPredicate{})).
+			Watches(&appsv1.Deployment{}, handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &gatewayapiv1.Gateway{}),
+				ctrlbuilder.WithPredicates(deploymentChanged))
 	}
 
 	return builder.
@@ -1203,6 +1216,19 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 		WatchesRawSource(inferenceServiceConfigSource).
 		Named("gateway-auth-bootstrap").
 		Complete(r)
+}
+
+func (r *GatewayReconciler) enqueueGatewaysForKuadrantMonitor(ctx context.Context, obj client.Object) []reconcile.Request {
+	var gateways gatewayapiv1.GatewayList
+	if err := r.List(ctx, &gateways, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "Unable to list Gateways for Kuadrant PodMonitor", "namespace", obj.GetNamespace())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(gateways.Items))
+	for i := range gateways.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gateways.Items[i])})
+	}
+	return requests
 }
 
 func inferenceServiceConfigMapPredicate() predicate.Predicate {

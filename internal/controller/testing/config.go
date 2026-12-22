@@ -126,6 +126,8 @@ func (e *Config) Start(ctx context.Context) *Client {
 	gomega.Expect(errClient).NotTo(gomega.HaveOccurred())
 	gomega.Expect(cli).NotTo(gomega.BeNil())
 
+	deploymentSelector, err := labels.Parse(constants.IstioGatewayDeploymentSelector)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	mgrOptions := ctrl.Options{
 		Scheme: envTest.Scheme,
 		Client: client.Options{
@@ -137,9 +139,7 @@ func (e *Config) Start(ctx context.Context) *Client {
 		},
 		Cache: cache.Options{
 			ByObject: map[client.Object]cache.ByObject{
-				&appsv1.Deployment{}: {Label: labels.SelectorFromSet(labels.Set{
-					constants.IstioManagedLabel: constants.OpenShiftGatewayDeploymentManager,
-				})},
+				&appsv1.Deployment{}: {Label: deploymentSelector},
 				&corev1.ConfigMap{}: {
 					Label: labels.SelectorFromSet(labels.Set{
 						constants.ODHManaged: "true",

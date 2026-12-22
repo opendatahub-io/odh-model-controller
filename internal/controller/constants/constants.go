@@ -173,6 +173,8 @@ const (
 	// The OpenShift controller uses this value on Deployments, not pod templates.
 	IstioManagedLabel                 = "gateway.istio.io/managed"
 	OpenShiftGatewayDeploymentManager = "openshift.io-gateway-controller-v1"
+	IstioGatewayDeploymentManager     = "istio.io-gateway-controller"
+	IstioGatewayDeploymentSelector    = IstioManagedLabel + " in (" + OpenShiftGatewayDeploymentManager + "," + IstioGatewayDeploymentManager + ")"
 
 	// AuthorinoTLSBootstrapAnnotation is a Gateway annotation that enables EnvoyFilter creation
 	// for Authorino TLS bootstrap even when the gateway has opendatahub.io/managed=false.
