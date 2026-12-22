@@ -41,13 +41,15 @@ objects:
         - name: kserve-container
           image: $(vllm-gaudi-image)
           command:
-            - python
-            - -m
-            - vllm.entrypoints.openai.api_server
+            - vllm
+            - serve
           args:
             - "--port=8080"
             - "--model=/mnt/models"
             - "--served-model-name={{.Name}}"
+            # Without this, vllm serve starts one API server per data-parallel rank,
+            # and exits when runtime LoRA updates are also enabled.
+            - "--api-server-count=1"
           env:
             - name: HF_HOME
               value: /tmp/hf_home

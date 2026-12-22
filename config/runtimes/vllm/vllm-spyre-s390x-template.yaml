@@ -37,12 +37,15 @@ objects:
           command:
             - /bin/bash
             - -c
-            - source /etc/profile.d/ibm-aiu-setup.sh && exec python3 -m vllm.entrypoints.openai.api_server "$@"
+            - source /etc/profile.d/ibm-aiu-setup.sh && exec vllm serve "$@"
             - --
           args:
             - '--model=/mnt/models'
             - '--port=8000'
             - '--served-model-name={{.Name}}'
+            # Without this, vllm serve starts one API server per data-parallel rank,
+            # and exits when runtime LoRA updates are also enabled.
+            - '--api-server-count=1'
           env:
             - name: HF_HOME
               value: /tmp/hf_home
