@@ -31,6 +31,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -136,6 +137,9 @@ func (e *Config) Start(ctx context.Context) *Client {
 		},
 		Cache: cache.Options{
 			ByObject: map[client.Object]cache.ByObject{
+				&appsv1.Deployment{}: {Label: labels.SelectorFromSet(labels.Set{
+					constants.IstioManagedLabel: constants.OpenShiftGatewayDeploymentManager,
+				})},
 				&corev1.ConfigMap{}: {
 					Label: labels.SelectorFromSet(labels.Set{
 						constants.ODHManaged: "true",

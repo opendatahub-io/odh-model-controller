@@ -22,8 +22,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
@@ -31,6 +33,7 @@ import (
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	istioclientv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -64,6 +67,7 @@ import (
 // for Authorino is available even when no models are deployed.
 type GatewayReconciler struct {
 	client.Client
+	apiReader         client.Reader
 	Recorder          events.EventRecorder
 	Scheme            *runtime.Scheme
 	envoyFilterLoader resources.EnvoyFilterTemplateLoader
@@ -73,9 +77,10 @@ type GatewayReconciler struct {
 	deltaProcessor    processors.DeltaProcessor
 }
 
-func NewGatewayReconciler(client client.Client, scheme *runtime.Scheme, recorder events.EventRecorder) *GatewayReconciler {
+func NewGatewayReconciler(client client.Client, apiReader client.Reader, scheme *runtime.Scheme, recorder events.EventRecorder) *GatewayReconciler {
 	return &GatewayReconciler{
 		Client:            client,
+		apiReader:         apiReader,
 		Recorder:          recorder,
 		Scheme:            scheme,
 		envoyFilterLoader: resources.NewKServeEnvoyFilterTemplateLoader(client),
@@ -86,7 +91,8 @@ func NewGatewayReconciler(client client.Client, scheme *runtime.Scheme, recorder
 	}
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=list;watch
 // +kubebuilder:rbac:groups=networking.istio.io,resources=envoyfilters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuadrant.io,resources=authpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=podmonitors,verbs=get;list;watch;create;update;patch;delete
@@ -116,12 +122,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	authErr := r.reconcileGatewayAuth(ctx, logger, gateway, referencedByLLMService)
-	monitoringErr := r.reconcileGatewayMonitoring(ctx, logger, gateway, referencedByLLMService)
+	result, monitoringErr := r.reconcileGatewayMonitoring(ctx, logger, gateway, referencedByLLMService)
+	if monitoringErr != nil {
+		r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway monitoring: %v", monitoringErr)
+	}
 	if err := errors.Join(authErr, monitoringErr); err != nil {
 		return ctrl.Result{}, err
 	}
-	logger.V(1).Info("Successfully reconciled Gateway resources")
-	return ctrl.Result{}, nil
+	return result, nil
 }
 
 func (r *GatewayReconciler) reconcileGatewayAuth(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) error {
@@ -155,19 +163,22 @@ func (r *GatewayReconciler) reconcileGatewayAuth(ctx context.Context, logger log
 	return nil
 }
 
-func (r *GatewayReconciler) reconcileGatewayMonitoring(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) error {
-	if scrape := gateway.GetLabels()[constants.RhoaiObservabilityLabel]; referencedByLLMService && scrape != "false" {
-		if err := r.reconcileGatewayPodMonitor(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
-			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway PodMonitor: %v", err)
-			return err
+func (r *GatewayReconciler) reconcileGatewayMonitoring(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) (ctrl.Result, error) {
+	if referencedByLLMService && gateway.Labels[constants.RhoaiObservabilityLabel] != "false" {
+		err := r.reconcileGatewayPodMonitor(ctx, logger, gateway)
+		if meta.IsNoMatchError(err) {
+			return ctrl.Result{}, r.setGatewayScrapeExclusion(ctx, gateway, false)
 		}
-	} else {
-		if err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
-			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete gateway PodMonitor: %v", err)
-			return err
-		}
+		return ctrl.Result{}, err
 	}
-	return nil
+	if err := r.setGatewayScrapeExclusion(ctx, gateway, false); err != nil {
+		return ctrl.Result{}, err
+	}
+	result, err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway)
+	if meta.IsNoMatchError(err) {
+		return ctrl.Result{}, nil
+	}
+	return result, err
 }
 
 func (r *GatewayReconciler) reconcileEnvoyFilter(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) error {
@@ -381,11 +392,29 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 
 	if existing != nil && !utils.IsManagedByOpenDataHub(existing) {
 		logger.V(1).Info("Skipping PodMonitor reconciliation - not managed by odh-model-controller", "name", podMonitorName)
-		return nil
+		return r.setGatewayScrapeExclusion(ctx, gateway, false)
 	}
 
+	var template *corev1.PodTemplateSpec
+	if isHandoffGateway(gateway) && gateway.Spec.GatewayClassName == "openshift-default" &&
+		!utils.IsExplicitlyUnmanaged(gateway) && !utils.IsOwnedByPlatformController(gateway) {
+		template, err = kuadrantScrapeTemplate(ctx, r.apiReader, gateway)
+		if err != nil {
+			return err
+		}
+	}
 	desired := r.desiredGatewayPodMonitor(gateway)
+	if template != nil && ownsGatewayScrapeExclusion(gateway) && template.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+		desired.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs = nil
+	}
+	if err := r.applyGatewayPodMonitor(ctx, logger, gateway, existing, desired); err != nil {
+		return err
+	}
+	return r.setGatewayScrapeExclusion(ctx, gateway, template != nil)
+}
 
+func (r *GatewayReconciler) applyGatewayPodMonitor(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, existing, desired *monitoringv1.PodMonitor) error {
+	podMonitorName := desired.Name
 	comparator := comparators.GetPodMonitorComparator()
 	delta := r.deltaProcessor.ComputeDelta(comparator, desired, existing)
 
@@ -417,7 +446,43 @@ func (r *GatewayReconciler) reconcileGatewayPodMonitor(ctx context.Context, logg
 	return nil
 }
 
-func (r *GatewayReconciler) deleteGatewayPodMonitorIfManaged(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) error {
+const gatewayScrapeIgnoreOwner = "odh-model-controller"
+
+func isHandoffGateway(gateway client.Object) bool {
+	return gateway.GetNamespace() == constants.DefaultGatewayNamespace && gateway.GetName() == constants.DefaultGatewayName
+}
+
+func ownsGatewayScrapeExclusion(gateway *gatewayapiv1.Gateway) bool {
+	return gateway.Spec.Infrastructure != nil && gateway.Spec.Infrastructure.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner
+}
+
+func (r *GatewayReconciler) setGatewayScrapeExclusion(ctx context.Context, gateway *gatewayapiv1.Gateway, enable bool) error {
+	if !isHandoffGateway(gateway) || (!enable && !ownsGatewayScrapeExclusion(gateway)) {
+		return nil
+	}
+	before := gateway.DeepCopy()
+	if enable {
+		if gateway.Spec.Infrastructure == nil {
+			gateway.Spec.Infrastructure = &gatewayapiv1.GatewayInfrastructure{}
+		}
+		infra := gateway.Spec.Infrastructure
+		if _, present := infra.Labels[gatewayScrapeIgnoreLabel]; present || len(infra.Labels) >= 8 {
+			return nil
+		}
+		if infra.Labels == nil {
+			infra.Labels = make(map[gatewayapiv1.LabelKey]gatewayapiv1.LabelValue)
+		}
+		infra.Labels[gatewayScrapeIgnoreLabel] = gatewayScrapeIgnoreOwner
+	} else {
+		delete(gateway.Spec.Infrastructure.Labels, gatewayScrapeIgnoreLabel)
+	}
+	if err := r.Patch(ctx, gateway, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to reconcile gateway scrape exclusion: %w", err)
+	}
+	return nil
+}
+
+func (r *GatewayReconciler) deleteGatewayPodMonitorIfManaged(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) (ctrl.Result, error) {
 	podMonitorName := constants.GetGatewayPodMonitorName(gateway.Name)
 
 	existing := &monitoringv1.PodMonitor{}
@@ -426,22 +491,32 @@ func (r *GatewayReconciler) deleteGatewayPodMonitorIfManaged(ctx context.Context
 		Namespace: gateway.Namespace,
 	}, existing); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return ctrl.Result{}, nil
 		}
-		return fmt.Errorf("failed to get existing PodMonitor: %w", err)
+		return ctrl.Result{}, fmt.Errorf("failed to get existing PodMonitor: %w", err)
 	}
 
 	if !utils.IsManagedByOpenDataHub(existing) {
 		logger.V(1).Info("Skipping PodMonitor deletion - not managed by odh-model-controller", "name", podMonitorName)
-		return nil
+		return ctrl.Result{}, nil
 	}
 
+	var opts []client.DeleteOption
+	if isHandoffGateway(gateway) {
+		deployments, err := gatewayDeployments(ctx, r.apiReader, gateway)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		for i := range deployments {
+			if deployments[i].Spec.Template.Labels[gatewayScrapeIgnoreLabel] == gatewayScrapeIgnoreOwner {
+				// Retry even if the Deployment is outside the filtered watch.
+				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			}
+		}
+		opts = append(opts, client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion})
+	}
 	logger.Info("Deleting PodMonitor", "name", podMonitorName)
-	if err := r.Client.Delete(ctx, existing); err != nil {
-		return fmt.Errorf("failed to delete PodMonitor: %w", err)
-	}
-
-	return nil
+	return ctrl.Result{}, r.Delete(ctx, existing, opts...)
 }
 
 // desiredGatewayPodMonitor returns the desired PodMonitor for scraping Istio/Envoy metrics
@@ -992,9 +1067,13 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 
 	gatewayPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			return utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
+			return isHandoffGateway(e.Object) || utils.ShouldCreateEnvoyFilterForGateway(e.Object.(*gatewayapiv1.Gateway))
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
+			if isHandoffGateway(e.ObjectNew) && (e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())) {
+				return true
+			}
 			oldLabManaged := e.ObjectOld.GetLabels()[constants.ODHManaged]
 			newLabManaged := e.ObjectNew.GetLabels()[constants.ODHManaged]
 			if oldLabManaged != newLabManaged {
@@ -1050,7 +1129,28 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, setupLog logr.Log
 		builder = builder.Owns(&kuadrantv1.AuthPolicy{}, ctrlbuilder.WithPredicates(managedPredicate))
 	}
 	if isPodMonitorAvailable {
-		builder = builder.Owns(&monitoringv1.PodMonitor{}, ctrlbuilder.WithPredicates(managedPredicate))
+		podMonitorPredicate := managedPredicate
+		podMonitorPredicate.UpdateFunc = func(e event.UpdateEvent) bool {
+			return utils.IsManagedByOpenDataHub(e.ObjectNew) ||
+				(e.ObjectOld.GetNamespace() == constants.DefaultGatewayNamespace && e.ObjectOld.GetName() == constants.GetGatewayPodMonitorName(constants.DefaultGatewayName) &&
+					utils.IsManagedByOpenDataHub(e.ObjectOld))
+		}
+		request := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: constants.DefaultGatewayNamespace, Name: constants.DefaultGatewayName}}
+		builder = builder.Owns(&monitoringv1.PodMonitor{}, ctrlbuilder.WithPredicates(podMonitorPredicate)).
+			Watches(&monitoringv1.PodMonitor{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
+				if obj.GetNamespace() == request.Namespace && obj.GetName() == kuadrantIstioPodMonitorName {
+					return []reconcile.Request{request}
+				}
+				return nil
+			}), ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{})).
+			Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
+				if obj.GetNamespace() == request.Namespace && slices.ContainsFunc(obj.GetOwnerReferences(), func(owner metav1.OwnerReference) bool {
+					return owner.Kind == gatewayKind && owner.Name == request.Name
+				}) {
+					return []reconcile.Request{request}
+				}
+				return nil
+			}), ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{}))
 	}
 
 	return builder.
