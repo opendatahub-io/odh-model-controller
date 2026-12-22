@@ -18,6 +18,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -114,6 +115,16 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Error(err, "Unable to determine if Gateway is referenced by LLMInferenceService")
 		return ctrl.Result{}, err
 	}
+	authErr := r.reconcileGatewayAuth(ctx, logger, gateway, referencedByLLMService)
+	monitoringErr := r.reconcileGatewayMonitoring(ctx, logger, gateway, referencedByLLMService)
+	if err := errors.Join(authErr, monitoringErr); err != nil {
+		return ctrl.Result{}, err
+	}
+	logger.V(1).Info("Successfully reconciled Gateway resources")
+	return ctrl.Result{}, nil
+}
+
+func (r *GatewayReconciler) reconcileGatewayAuth(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) error {
 	gatewayInUse := utils.IsAuthorinoTLSBootstrapEnabled(gateway) || referencedByLLMService
 	shouldCreateEnvoyFilter := gatewayInUse && utils.ShouldCreateEnvoyFilterForGateway(gateway)
 	shouldCreateAuthPolicy := gatewayInUse && !utils.IsExplicitlyUnmanaged(gateway) && !utils.IsOwnedByPlatformController(gateway)
@@ -121,41 +132,42 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if shouldCreateEnvoyFilter {
 		if err := r.reconcileEnvoyFilter(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile EnvoyFilter: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	} else {
 		if err := r.deleteEnvoyFilterIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete EnvoyFilter: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	}
 
 	if shouldCreateAuthPolicy {
 		if err := r.reconcileAuthPolicy(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile AuthPolicy: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	} else {
 		if err := r.deleteAuthPolicyIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete AuthPolicy: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	}
+	return nil
+}
 
+func (r *GatewayReconciler) reconcileGatewayMonitoring(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway, referencedByLLMService bool) error {
 	if scrape := gateway.GetLabels()[constants.RhoaiObservabilityLabel]; referencedByLLMService && scrape != "false" {
 		if err := r.reconcileGatewayPodMonitor(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to reconcile gateway PodMonitor: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	} else {
 		if err := r.deleteGatewayPodMonitorIfManaged(ctx, logger, gateway); err != nil && !meta.IsNoMatchError(err) {
 			r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ReconcileError", "Reconcile", "Failed to delete gateway PodMonitor: %v", err)
-			return ctrl.Result{}, err
+			return err
 		}
 	}
-
-	logger.V(1).Info("Successfully reconciled Gateway resources")
-	return ctrl.Result{}, nil
+	return nil
 }
 
 func (r *GatewayReconciler) reconcileEnvoyFilter(ctx context.Context, logger logr.Logger, gateway *gatewayapiv1.Gateway) error {
