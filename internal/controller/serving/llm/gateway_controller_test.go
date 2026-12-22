@@ -19,6 +19,7 @@ package llm_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
@@ -28,12 +29,17 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	istioclientv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	kserveconstants "github.com/kserve/kserve/pkg/constants"
 
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/constants"
+	"github.com/opendatahub-io/odh-model-controller/internal/controller/serving/llm"
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/serving/llm/fixture"
 	pkgtest "github.com/opendatahub-io/odh-model-controller/internal/controller/testing"
 	testutils "github.com/opendatahub-io/odh-model-controller/test/utils"
@@ -535,6 +541,27 @@ var _ = Describe("Gateway Controller", func() {
 	})
 
 	Context("Gateway PodMonitor", func() {
+		It("reconciles the PodMonitor despite an AuthPolicy read error", func(ctx SpecContext) {
+			gateway := fixture.ManagedGateway(constants.DefaultGatewayName, constants.DefaultGatewayNamespace, GatewayClassName)
+			gateway.UID = "auth-error-gateway"
+			authErr := errors.New("injected AuthPolicy read failure")
+			scheme := envTest.Client.Scheme()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gateway).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kuadrantv1.AuthPolicy); ok {
+						return authErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}).Build()
+			r := llm.NewGatewayReconciler(c, scheme, events.NewFakeRecorder(1))
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
+			Expect(err).To(MatchError(authErr))
+			var monitor monitoringv1.PodMonitor
+			key := client.ObjectKey{Namespace: gateway.Namespace, Name: constants.GetGatewayPodMonitorName(gateway.Name)}
+			Expect(c.Get(ctx, key, &monitor)).To(Succeed())
+			Expect(monitor.Spec.PodMetricsEndpoints[0].MetricRelabelConfigs).To(ConsistOf(HaveField("Action", "keep")))
+		})
+
 		It("should create PodMonitor when gateway is referenced by LLMInferenceService", func(ctx SpecContext) {
 			gatewayName := setupReferencedGateway(ctx)
 
