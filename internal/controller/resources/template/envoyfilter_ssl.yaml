@@ -9,29 +9,18 @@ metadata:
     "app.kubernetes.io/part-of":    "llminferenceservice"
     "app.kubernetes.io/managed-by": "odh-model-controller"
 spec:
-  priority: -1
+  # Positive priority is applied after Kuadrant's default (0) cluster ADD.
+  # Workaround until https://github.com/Kuadrant/kuadrant-operator/issues/1531
+  priority: 10
   configPatches:
     - applyTo: CLUSTER
       match:
+        context: GATEWAY
         cluster:
-          service: authorino-authorino-authorization.{{ .KuadrantNamespace }}.svc.cluster.local
-      patch:
-        operation: ADD
-        value:
           name: kuadrant-auth-service
-          type: STRICT_DNS
-          connect_timeout: 1s
-          lb_policy: ROUND_ROBIN
-          http2_protocol_options: {}
-          load_assignment:
-            cluster_name: kuadrant-auth-service
-            endpoints:
-              - lb_endpoints:
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: authorino-authorino-authorization.{{ .KuadrantNamespace }}.svc.cluster.local
-                          port_value: 50051
+      patch:
+        operation: MERGE
+        value:
           transport_socket:
             name: envoy.transport_sockets.tls
             typed_config:
