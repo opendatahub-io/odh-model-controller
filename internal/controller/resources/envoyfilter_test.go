@@ -82,6 +82,21 @@ var _ = Describe("EnvoyFilterTemplateLoader", func() {
 			Expect(envoyFilter.Spec.ConfigPatches).ToNot(BeEmpty())
 		})
 
+		It("should merge service-CA TLS onto kuadrant-auth-service", func(ctx SpecContext) {
+			envoyFilter, err := loader.Load(ctx, "openshift-ingress", "openshift-ai-inference")
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(envoyFilter.Spec.Priority).To(BeNumerically(">", 0))
+			Expect(envoyFilter.Spec.ConfigPatches).To(HaveLen(1))
+
+			patch := envoyFilter.Spec.ConfigPatches[0]
+			Expect(patch.ApplyTo).To(Equal(istiov1alpha3.EnvoyFilter_CLUSTER))
+			Expect(patch.GetPatch().GetOperation()).To(Equal(istiov1alpha3.EnvoyFilter_Patch_MERGE))
+			Expect(patch.GetMatch().GetCluster().GetName()).To(Equal("kuadrant-auth-service"))
+			Expect(patch.GetPatch().GetValue().GetFields()).To(HaveKey("transport_socket"))
+			Expect(patch.GetPatch().GetValue().GetFields()).NotTo(HaveKey("load_assignment"))
+		})
+
 		It("should have managed-by label", func(ctx SpecContext) {
 			envoyFilter, err := loader.Load(ctx, "openshift-ingress", "openshift-ai-inference")
 
